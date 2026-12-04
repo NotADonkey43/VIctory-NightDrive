@@ -12,6 +12,14 @@ Use **Quick setup** to choose a starting point for graphics. **Settings** groups
 
 **Browse runtime settings** is a source index, not a list of supported player features. It includes experiment, command-line and diagnostics entries. A name appearing there does not mean the release uses it on Windows, or that it has an effect in Play. Keep those entries at default unless you know which code path consumes them. Game-owned options such as volume and audio output remain in the game or Windows. F1 still provides the in-game controls that need a running title, including the binding editor.
 
+## First-time downloads
+
+The first Play or graphics preparation downloads the required graphics and storage
+components from Microsoft and NVIDIA. Victory checks the downloads and reuses them
+on later runs. An internet connection is needed once unless files need repair.
+If Windows needs the x64 Visual C++ Redistributable, Victory opens the official
+Microsoft instructions on request. Install it, then try again.
+
 ## Build and package
 
 From this checkout, run `pwsh -NoProfile -File tools/launcher/Build.ps1 -Output <existing-package-folder>` using the matching pinned runtime payload. Build generates the expert index from this checkout’s runtime source. A portable source folder may instead pass the packaged `settings.tsv` via `-Catalog` (the full Rust checkout is not bundled). The script requires the original launcher icon and does not build Rust or compile shaders.

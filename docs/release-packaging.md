@@ -15,13 +15,13 @@ A fresh history is not a change of ownership or clearance to publish.
 - One bundled `runtime/victory.exe`, based on SandBar, plus the Night Drive
   DirectStorage bridge. The SandBar defaults profile uses that same executable;
   it is not a second stock executable.
-- Approved redistributable dependencies needed by that runtime, with the required
-  notices: Direct3D 12 Agility, DXC/DXIL, DirectStorage, Visual C++ runtime, and
-  NVIDIA Streamline, DLSS and frame generation. Review the exact versions and
-  terms before distributing; vendor provenance alone does not grant permission.
-- Corresponding source (or another GPL-compliant means of providing it) for the
-  exact bundled runtime and applicable components. The launcher-only source in
-  the current local ZIP is not the complete runtime source.
+- No vendor DLLs. Play and graphics preparation fetch pinned x64 Agility,
+  DXC/DXIL, DirectStorage and NVIDIA Streamline packages directly from the
+  vendors. See `tools/launcher/VendorSetup.cs` for URLs, versions and hashes.
+  Notices are extracted with the selected files. Visual C++ comes from the
+  system x64 redistributable; setup links to Microsoft if it is missing or old.
+- Publish the companion source archive alongside the binary ZIP. `SOURCE.txt`
+  in the launcher ZIP names the exact snapshot and source archive checksum.
 
 Never package the game executable, title DLLs or archives, game assets, shader
 containers, translated shaders, driver pipeline caches, private recipe backups,
@@ -36,3 +36,34 @@ This checklist is not legal clearance. Review the inherited source and the
 scope of the prior takedown, the provenance of policy exceptions (including the
 BCPack format tables), and the exact licences of bundled vendor files before
 making the source or the launcher public.
+
+## Build and verify
+
+Use x64 Visual Studio Build Tools with the C++ workload, Windows SDK, the
+Rust toolchain pinned in `rust-toolchain.toml`, PowerShell 7, and Python 3.11+
+for packaging. From the repository root in an x64 developer shell:
+
+```text
+cargo build --release --locked -p victory
+```
+
+The original pinned runtime was built from the runtime source at `72b8177d`
+in the cumulative development lineage, with the 14.52 x64 MSVC toolset.
+It was built with `VICTORY_DXIL` pointing to the Windows SDK 10.0.26100.0
+x64 `dxil.dll`. Identical source does not promise bit-identical builds across
+toolsets, paths, and build environments. Use the actual release binary hashes.
+Build the bridge using the official DirectStorage SDK 1.4.0 and the x64 command
+in `tools/native-dstorage-bridge/README.md` (release bridge: `/O2`, no test macros).
+Place `victory.exe` and `victory-dstorage-bridge.dll` in a staging folder outside Git.
+Update the binary pins in `Engine.cs` and `RuntimeStore.cs` when issuing new builds.
+
+```text
+python tools/launcher/package_release.py --binaries <staging-folder> --output <new-release.zip>
+```
+
+The packager requires a clean commit, validates both binary pins and the payload
+allowlist, and generates a corresponding source ZIP from tracked files only.
+For a local install check, extract the binary ZIP; `VictoryLauncher.exe --setup-runtime <scratch-home>`
+installs and checks dependencies in an isolated location without running a game.
+The runtime install path changes relative to the earlier bundled launcher; native
+pipeline warm receipts may need refreshing even when translated shaders remain valid.
