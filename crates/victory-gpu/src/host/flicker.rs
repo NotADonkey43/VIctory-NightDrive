@@ -418,13 +418,6 @@ fn in_source_tree(path: &Path) -> bool {
             _ => break absolute.clone(),
         }
     };
-    let compiled = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    if let Ok(root) = std::fs::canonicalize(compiled)
-        && root.join(".victory-root").is_file()
-        && resolved.starts_with(&root)
-    {
-        return true;
-    }
     resolved.ancestors().any(|a| a.join(".victory-root").is_file())
 }
 

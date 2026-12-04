@@ -43,26 +43,34 @@ Use x64 Visual Studio Build Tools with the C++ workload, Windows SDK, the
 Rust toolchain pinned in `rust-toolchain.toml`, PowerShell 7, and Python 3.11+
 for packaging. From the repository root in an x64 developer shell:
 
-```text
-cargo build --release --locked -p victory
+```powershell
+pwsh -File tools/launcher/BuildRuntime.ps1 -TargetDirectory <external-target-folder>
 ```
 
 The original pinned runtime was built from the runtime source at `72b8177d`
 in the cumulative development lineage, with the 14.52 x64 MSVC toolset.
 It was built with `VICTORY_DXIL` pointing to the Windows SDK 10.0.26100.0
-x64 `dxil.dll`. Identical source does not promise bit-identical builds across
-toolsets, paths, and build environments. Use the actual release binary hashes.
+x64 `dxil.dll`. For new releases, use the script above: it remaps compiler
+paths under the checkout, Cargo home and target directory. The runtime's
+output policy uses the destination's `.victory-root` marker ancestry rather
+than embedding the build checkout. Identical source does not promise
+bit-identical builds across toolsets and environments. Use the actual release
+binary hashes; the script's executable is under `x86_64-pc-windows-msvc/release`
+in the target directory.
 Build the bridge using the official DirectStorage SDK 1.4.0 and the x64 command
 in `tools/native-dstorage-bridge/README.md` (release bridge: `/O2`, no test macros).
 Place `victory.exe` and `victory-dstorage-bridge.dll` in a staging folder outside Git.
-Update the binary pins in `Engine.cs` and `RuntimeStore.cs` when issuing new builds.
+Update the runtime pin in `Engine.cs`. `RuntimeStore.cs` references that pin;
+update its other hashes only if those payload files change.
 
 ```text
-python tools/launcher/package_release.py --binaries <staging-folder> --output <new-release.zip>
+python tools/launcher/package_release.py --binaries <staging-folder> --output <new-release.zip> --build-root <external-build-root>
 ```
 
 The packager requires a clean commit, validates both binary pins and the payload
 allowlist, and generates a corresponding source ZIP from tracked files only.
+It rejects build-machine paths in both archives. Pass each additional build
+root using `--build-root`, especially when packaging binaries built elsewhere.
 For a local install check, extract the binary ZIP; `VictoryLauncher.exe --setup-runtime <scratch-home>`
 installs and checks dependencies in an isolated location without running a game.
 The runtime install path changes relative to the earlier bundled launcher; native
