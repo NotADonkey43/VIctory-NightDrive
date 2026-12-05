@@ -767,8 +767,11 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            let direct = used && warm::direct_library();
+            if !direct {
+                warm::run(jobs, None, false, used, None)?;
+            }
+            warm::into_library(jobs, direct)
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),

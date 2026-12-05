@@ -96,6 +96,7 @@ internal sealed class SettingsPage {
   Choice("Compatibility","VICTORY_LOG","Log detail","Quiet preserves the tested log filter. Warnings and errors is the standard warning level. Session details includes texture and memory activity.","warning:Quiet (tested profile)|warn:Warnings and errors|info:Session details|error:Errors only");
   BuildCatalog(diagnostics);
  }
+ internal void AddMemoryControl(UIElement control){groups["Memory & streaming"].Children.Add(control);}
  void Toggle(string group,string key,string title,string hint){Choice(group,key,title,hint,"1:On|0:Off");}
  void Choice(string group,string key,string title,string hint,string options,bool editable=false){
   StackPanel stack;

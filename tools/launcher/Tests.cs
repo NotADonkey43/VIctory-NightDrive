@@ -65,6 +65,13 @@ internal static class Tests {
    box.IsChecked=true;
    if(u.Setup(line=>{}).Plan(cmd).EnvironmentVariables["VICTORY_EXACT64"]!=Launcher.ExactWave64Reflections)throw new Exception("Wrong exact reflection scope in "+cmd);
   }
+  var rays=(ComboBox)u.View.FindName("Rays");int earlier=rays.SelectedIndex;
+  rays.SelectedIndex=2;box.IsChecked=false;
+  foreach(string cmd in new[]{"run","shaders","preload","pipeline-status"}){
+   var auto=u.Setup(line=>{}).Plan(cmd).EnvironmentVariables;
+   if(auto["VICTORY_EXACT64"]!=Launcher.ExactWave64Reflections||auto["VICTORY_HW_RT_REFIT"]!="1"||auto["VICTORY_RAYMISS_KEEP"]!="1"||auto.ContainsKey("VICTORY_HWRT_FREEZE")||auto.ContainsKey("VICTORY_HWRT_EVENTS"))throw new Exception("Wrong automatic DXR configuration in "+cmd);
+  }
+  rays.SelectedIndex=earlier;box.IsChecked=true;
   var old=Path.Combine(tmp,"legacy-exact.xml");
   new System.Xml.Linq.XElement("profile",new System.Xml.Linq.XElement("game",tmp),new System.Xml.Linq.XElement("extra","VICTORY_EXACT64="+Launcher.ExactWave64Reflections+"\nVICTORY_WINDOWS_BAR_MB=2048")).Save(old);
   var migrated=new Launcher(old);
@@ -105,12 +112,42 @@ internal static class Tests {
   u.RestoreQuality();
  }
  static void CheckBalanced(Launcher u){
-  var expected=new[]{"VICTORY_MENU_CONSOLE=series-x","VICTORY_NATIVE_1440P=1","VICTORY_DLSS_MODE=balanced","VICTORY_DLSS_PRESET=l","VICTORY_PROMPTS=gamepad","VICTORY_FRAMEGEN=0","VICTORY_HW_RT=0","VICTORY_FRAME_INTERVAL_US=1000","VICTORY_VRAM_BUDGET_MB=","VICTORY_SOFT_VIEWS=copies","VICTORY_DSTORAGE_IO=windows-batch","VICTORY_TEXTURE_ROOM_PERCENT=90","VICTORY_KEEP_SHOWN=1","VICTORY_UPLOAD_AHEAD=1","VICTORY_POOL_TRIM=1","VICTORY_GPU_DETILE=0","VICTORY_POOL_SMALL=1","VICTORY_PAINTED_EVERY=4","VICTORY_WINDOWS_BAR_MB=4096","VICTORY_FILE_BACKED_PAGES=1","VICTORY_WINDOWS_FILE_BACKED_PAGES=1","VICTORY_LOG=warning","VICTORY_SAMPLED_MARKS=1","VICTORY_LEVELS_ON_DEMAND=0","VICTORY_JOIN_PARTS=8","VICTORY_THIN=1","VICTORY_SMALL_WHEN_FULL=1","VICTORY_CARD_WINDOWS_IDLE_MS=1000","VICTORY_TEXTURE_STAGE_MS=8","VICTORY_AMBIENT=0.8","VICTORY_AMBIENT_SPECULAR=1","VICTORY_TITLE_MEMORY=own","VICTORY_TEXTURE_NO_WAIT=1","VICTORY_INPLACE_VIEW=2","VICTORY_RELAY=1","VICTORY_CARD_STEPS=1"};
+  var quality=u.Setup(line=>{});
+  u.RestoreBalanced();
+  var balanced=u.Setup(line=>{});
+  var changes=new System.Collections.Generic.Dictionary<string,string>{
+   {"VICTORY_DLSS_MODE","balanced"},{"VICTORY_NATIVE_1440P","0"},
+   {"VICTORY_RENDER_1080P","1"},{"VICTORY_TEXTURE_ROOM_PERCENT","90"}
+  };
   foreach(var cmd in new[]{"run","shaders","preload","pipeline-status"}){
-   var env=u.Setup(line=>{}).Plan(cmd).EnvironmentVariables;
-   foreach(var line in expected){var a=line.Split('=');if((env[a[0]]??"")!=a[1])throw new Exception("Balanced mismatch in "+cmd+": "+line);}
+   var expected=quality.Plan(cmd).EnvironmentVariables;
+   var actual=balanced.Plan(cmd).EnvironmentVariables;
+   foreach(var change in changes)expected[change.Key]=change.Value;
+   foreach(string key in expected.Keys.Cast<string>().Union(actual.Keys.Cast<string>()).Where(k=>k.StartsWith("VICTORY_")))
+    if(!String.Equals(expected[key],actual[key],StringComparison.Ordinal))throw new Exception("Balanced differs from Quality in "+cmd+": "+key);
   }
-  if(((CheckBox)u.View.FindName("Borderless")).IsChecked!=true)throw new Exception("Balanced should use borderless fullscreen");
+  if(((CheckBox)u.View.FindName("Borderless")).IsChecked!=true)throw new Exception("Balanced should inherit borderless fullscreen");
+ }
+ static void CheckFirstSparseChoice(string tmp){
+  var descriptor=new byte[32];descriptor[28]=17;
+  if(!SparseStorage.IsNvmeDescriptor(descriptor,32)||SparseStorage.IsNvmeDescriptor(descriptor,31)||SparseStorage.IsNvmeDescriptor(new byte[32],32))throw new Exception("Wrong NVMe bus classification");
+  var dir=Directory.CreateDirectory(Path.Combine(tmp,"sparse-test")).FullName;
+  var game=Directory.CreateDirectory(Path.Combine(dir,"game")).FullName;
+  File.WriteAllText(Path.Combine(game,"game_scarlett_master.exe"),"");
+  var chosen=Path.Combine(dir,"scratch");SparseStorage.Validate(chosen,game);
+  var unsafePath=Path.Combine(game,"must-not-be-created");
+  bool refused=false;try{SparseStorage.Validate(unsafePath,game);}catch(IOException){refused=true;}
+  if(!refused||Directory.Exists(unsafePath))throw new Exception("Sparse storage touched the game folder");
+  var profile=Path.Combine(dir,"profile.xml");var fresh=new Launcher(profile);
+  ((TextBox)fresh.View.FindName("Game")).Text=game;
+  int probes=0;fresh.ConsiderSparseStorage(path=>{probes++;return chosen;});
+  if(probes!=1||fresh.Setup(line=>{}).Env["VICTORY_PHYSICAL_PAGES_DIR"]!=Path.Combine(chosen,GameLocation.Key(game)))throw new Exception("First folder did not seed sparse backing");
+  var box=(CheckBox)fresh.View.FindName("NvmePages");box.IsChecked=false;box.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+  var reopened=new Launcher(profile);reopened.ConsiderSparseStorage(path=>{probes++;return chosen;});
+  if(probes!=1||((CheckBox)reopened.View.FindName("NvmePages")).IsChecked==true||reopened.Setup(line=>{}).Env.ContainsKey("VICTORY_PHYSICAL_PAGES_DIR"))throw new Exception("Saved sparse opt-out was not respected");
+  var saved=System.Xml.Linq.XElement.Load(profile);
+  if((string)saved.Element("nvmeFolder")!=chosen)throw new Exception("Sparse folder override was not saved");
+  Console.WriteLine("First-run sparse suggestion, saved opt-out and custom folder validated.");
  }
  static void CheckNvmePages(Launcher u,string tmp){
   var setting=(CheckBox)u.View.FindName("NvmePages");
@@ -168,11 +205,12 @@ internal static class Tests {
   u.Navigate(1,false);CheckExpanderHeader(w,advanced);u.Navigate(0,false);
   Console.WriteLine("Expander text contrast verified in both open and closed states.");
   if(advanced.IsExpanded||!((StackPanel)advanced.Content).Children.Contains((UIElement)w.FindName("QueueDetail"))||!Equals(((Button)w.FindName("Nav1")).Content,"Smoother play")||!Equals(((Button)w.FindName("Pipelines")).Content,"Reduce stutter"))throw new Exception("Player-facing setup and Advanced tools are not separated");
+  if(((TextBlock)u.View.FindName("BuildRevision")).Text!=Launcher.BuildRevision()||Launcher.BuildRevision().Length==0)throw new Exception("Missing launcher build revision");
   CheckQuality(u);
   ((TextBox)w.FindName("Extra")).Text="VICTORY_SAMPLED_MARKS=0";
   u.SetOption("VICTORY_DLSS_PRESET","k");
   u.RestoreQuality();CheckQuality(u);
-  u.RestoreBalanced();CheckBalanced(u);
+  CheckBalanced(u);
   u.RestoreQuality();
   Console.WriteLine("Quality defaults, Balanced preset, and 96–97% texture shares verified for Play and preparation.");
   if(u.CatalogCount<400)throw new Exception("Runtime settings catalog missing");
@@ -185,7 +223,7 @@ internal static class Tests {
   var again=new Launcher(Path.Combine(tmp,"settings.xml"));if(again.Setup(line=>{}).Env["VICTORY_DSTORAGE_IO"]!="one")throw new Exception("Typed settings did not persist");
   u.SetOption("VICTORY_FRAME_INTERVAL_US",null);u.SetOption("VICTORY_DSTORAGE_IO",null);u.SetOption("VICTORY_MNK",null);
   Console.WriteLine("Guided setup, "+u.CatalogCount+" catalog entries, typed settings and settings round trip verified.");
-  CheckSandBarPreset(u);CheckStockProfile(u,tmp);CheckCpuVram(u);CheckExactWave64(u,tmp);CheckNvmePages(u,tmp);var prompts=(ComboBox)w.FindName("Prompts");for(int i=0;i<3;i++){prompts.SelectedIndex=i;var opts=u.Setup(line=>{}).Env;if(i==0?opts.ContainsKey("VICTORY_PROMPTS"):opts["VICTORY_PROMPTS"]!=(i==1?"gamepad":"keys"))throw new Exception("Wrong prompt mapping");}prompts.SelectedIndex=1;var histories=Directory.GetDirectories(Path.Combine(tmp,"shared-save-tests","sessions")).Select(v=>Path.Combine(v,"fixture","data")).ToArray();var dlg=SaveHistory.Create(w,histories);dlg.ShowActivated=false;dlg.Show();dlg.Width=380;dlg.Height=310;dlg.UpdateLayout();var ok=(Button)dlg.FindName("Accept");var rows=(ListBox)dlg.FindName("Histories");if(ok.IsEnabled||rows.Items.Count!=2||rows.ActualHeight<=0||ok.TranslatePoint(new Point(0,0),dlg).Y+ok.ActualHeight>dlg.ActualHeight)throw new Exception("Save chooser layout");rows.SelectedIndex=1;if(!ok.IsEnabled||ok.Style!=w.FindResource(typeof(Button)))throw new Exception("Save chooser selection or theme");dlg.Close();var custom=(Expander)w.FindName("Custom");((TextBox)w.FindName("Sources")).Text=tmp;if(u.ShaderSource()!="")throw new Exception("Hidden override selected");custom.IsExpanded=true;if(u.ShaderSource()!=tmp)throw new Exception("Unpacked source ignored");custom.IsExpanded=false;if(!((Button)w.FindName("ReShaders")).IsEnabled)throw new Exception("Clean build requires extra input");foreach(var width in new[]{550,850}){w.Width=width;w.Height=width==550?420:665;for(int i=0;i<4;i++){u.Navigate(i, inspectQueue:false);w.UpdateLayout();var page=(StackPanel)w.FindName("Page"+i);var area=(ScrollViewer)w.FindName("Viewport");if(!page.IsVisible||area.ExtentWidth>area.ViewportWidth+1||play.ActualHeight<24||play.TranslatePoint(new Point(0,0),w).Y+play.ActualHeight>w.ActualHeight)throw new Exception("Layout overflow at "+width+" page "+i);}}
+  CheckSandBarPreset(u);CheckStockProfile(u,tmp);CheckCpuVram(u);CheckExactWave64(u,tmp);CheckNvmePages(u,tmp);CheckFirstSparseChoice(tmp);var prompts=(ComboBox)w.FindName("Prompts");for(int i=0;i<3;i++){prompts.SelectedIndex=i;var opts=u.Setup(line=>{}).Env;if(i==0?opts.ContainsKey("VICTORY_PROMPTS"):opts["VICTORY_PROMPTS"]!=(i==1?"gamepad":"keys"))throw new Exception("Wrong prompt mapping");}prompts.SelectedIndex=1;var histories=Directory.GetDirectories(Path.Combine(tmp,"shared-save-tests","sessions")).Select(v=>Path.Combine(v,"fixture","data")).ToArray();var dlg=SaveHistory.Create(w,histories);dlg.ShowActivated=false;dlg.Show();dlg.Width=380;dlg.Height=310;dlg.UpdateLayout();var ok=(Button)dlg.FindName("Accept");var rows=(ListBox)dlg.FindName("Histories");if(ok.IsEnabled||rows.Items.Count!=2||rows.ActualHeight<=0||ok.TranslatePoint(new Point(0,0),dlg).Y+ok.ActualHeight>dlg.ActualHeight)throw new Exception("Save chooser layout");rows.SelectedIndex=1;if(!ok.IsEnabled||ok.Style!=w.FindResource(typeof(Button)))throw new Exception("Save chooser selection or theme");dlg.Close();var custom=(Expander)w.FindName("Custom");((TextBox)w.FindName("Sources")).Text=tmp;if(u.ShaderSource()!="")throw new Exception("Hidden override selected");custom.IsExpanded=true;if(u.ShaderSource()!=tmp)throw new Exception("Unpacked source ignored");custom.IsExpanded=false;if(!((Button)w.FindName("ReShaders")).IsEnabled)throw new Exception("Clean build requires extra input");foreach(var width in new[]{550,850}){w.Width=width;w.Height=width==550?420:665;for(int i=0;i<4;i++){u.Navigate(i, inspectQueue:false);w.UpdateLayout();var page=(StackPanel)w.FindName("Page"+i);var area=(ScrollViewer)w.FindName("Viewport");if(!page.IsVisible||area.ExtentWidth>area.ViewportWidth+1||play.ActualHeight<24||play.TranslatePoint(new Point(0,0),w).Y+play.ActualHeight>w.ActualHeight)throw new Exception("Layout overflow at "+width+" page "+i);}}
  u.Navigate(0,false);
  var journey=(FrameworkElement)w.FindName("SetupJourney");var tuning=(Expander)w.FindName("PlayTuning");var gameField=(TextBox)w.FindName("Game");
  if(!journey.IsVisible||tuning.IsExpanded)throw new Exception("Setup must take priority over play options");

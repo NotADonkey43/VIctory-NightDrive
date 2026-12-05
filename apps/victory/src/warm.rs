@@ -463,6 +463,10 @@ fn spawn_library_worker<'scope, 'env>(
     Ok(())
 }
 
+pub fn direct_library() -> bool {
+    shared_on() && std::env::var_os("VICTORY_WARM_DIRECT").is_some_and(|v| v == "1")
+}
+
 /// `victory preload`'s last step: the pipelines a run makes while it loads
 /// (the early list) and those that take a second or more, made again in this
 /// process and stored in the host pipeline library the runs load at their
@@ -470,7 +474,7 @@ fn spawn_library_worker<'scope, 'env>(
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
+pub fn into_library(jobs: Option<usize>, direct: bool) -> Result<()> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -490,15 +494,24 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     let threads = library_workers(jobs, all.len());
+    let eligible: HashSet<_> = if direct {
+        println!("Direct startup warm: one Victory process, no driver pre-pass");
+        let candidates: Vec<_> = all.iter().copied().filter(|&n| early.contains(keys[n].as_str())).collect();
+        let names = known::names(&dir, &candidates, threads);
+        names.into_iter().flatten().collect()
+    } else {
+        Default::default()
+    };
+    let ready = Mutex::new(HashSet::new());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, total, dir, ready) = (&count, &made, all.len(), &dir, &ready);
             spawn_library_worker(s, t, move || {
-                known::make(dir, &these, |_, came| {
+                let prepare = || known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -506,11 +519,33 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }
                 });
+                if direct {
+                    let warmed = known::warmed_names(prepare);
+                    lock(ready).extend(warmed);
+                } else {
+                    prepare();
+                }
             })?;
         }
         Ok(())
     })?;
-    known::keep_library();
+    let saved = known::keep_library();
+    if direct && !all.is_empty() {
+        anyhow::ensure!(count.load(Ordering::Relaxed) == all.len(), "could not read all startup pipeline recipes");
+        anyhow::ensure!(saved, "could not save the startup pipeline library");
+        let (_, card) = fingerprint();
+        let marks = mark_fingerprint(&known::made_for(), &program(), &card, true);
+        let path = dir.join("warm-done.txt");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let existing = done_names(&text, &marks);
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let ready = ready.into_inner().unwrap_or_else(|e| e.into_inner());
+        for name in ready.intersection(&eligible) {
+            if !existing.contains(name.as_str()) {
+                writeln!(out, "{marks} {name}")?;
+            }
+        }
+    }
     println!(
         "{} of {} in the pipeline library in {:.0} s",
         made.load(Ordering::Relaxed),

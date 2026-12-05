@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 internal sealed class Engine {
  internal static readonly string Root=AppDomain.CurrentDomain.BaseDirectory, Runtime=RuntimeStore.Locate(), Exe=Path.Combine(Runtime,"victory.exe");
- internal const string Pin="65253A58E7E501E8888E57F96F8C0EF5C613C5CC345A83BAD7EC72372428D3E1";
+ internal const string Pin="85DF31674E371CF15610874D31D34252CCE2E30C368EA998C399FA328C6D2596";
  internal readonly string Home, Game, Cache; internal readonly bool Stock; internal readonly Dictionary<string,string> Env; internal readonly Action<string> Log; readonly object gate=new object(); readonly string logFile;
  internal Engine(string game,string home,Action<string> log,bool stock=false) { Stock=stock; Game=Path.GetFullPath(game);Home=home;Cache=Path.Combine(home,"cache");Directory.CreateDirectory(Home);Directory.CreateDirectory(Cache);Log=log;logFile=Path.Combine(Home,"session-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log"); Env=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase); if(!Stock)foreach(string line in File.ReadAllLines(Path.Combine(Root,"defaults.ini")))Option(line); Env["VICTORY_HOME"]=Home;Env["VICTORY_DATA_DIR"]=Path.Combine(SharedGameData.Root(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(Home))),Path.GetFileName(Home)),"data");Env["VICTORY_CACHE_DIR"]=Cache;Env["VICTORY_GAME_DIR"]=Game;Env["VICTORY_STREAMLINE_DIR"]=Path.Combine(Runtime,"streamline");Env["VICTORY_DXC"]=Runtime;Env["VICTORY_DXIL"]=Path.Combine(Runtime,"dxil.dll");Env["NO_COLOR"]="1"; }
  internal void Option(string line){if(String.IsNullOrWhiteSpace(line)||line.TrimStart().StartsWith("#"))return;int n=line.IndexOf('=');if(n<1||!Regex.IsMatch(line.Substring(0,n),@"^VICTORY_[A-Z0-9_]+$"))throw new ArgumentException("Expected VICTORY_NAME=value: "+line);Env[line.Substring(0,n)]=line.Substring(n+1);}
@@ -65,14 +65,23 @@ internal sealed class Engine {
  internal void AddStarterPack(){if(CanAddRecipePack&&File.Exists(StarterPack))RecipePack(true,StarterPack);}
  internal void Pipelines(bool rebuild){string dir=Path.Combine(Cache,"pipelines");string book=Path.Combine(dir,"known-pipelines.bin");if(!File.Exists(book)||new FileInfo(book).Length==0)throw new InvalidOperationException("No recorded pipeline recipes yet. Play a scene first, then return here to warm its pipelines.");if(rebuild){Rotate(Path.Combine(dir,"adapters"));Rotate(Path.Combine(dir,"host-pipelines.bin"));Rotate(Path.Combine(dir,"host-pipelines.preloaded"));Rotate(Path.Combine(dir,"host-pipelines.next"));Rotate(Path.Combine(dir,"warm-done.txt"));}string empty=Directory.CreateDirectory(Path.Combine(Home,"empty-"+Guid.NewGuid().ToString("N"))).FullName;try{
  int stored=-1,attempted=-1;
- int rc=Execute(PipelinePlan("preload",empty),false,line=>{
+ Action<string> report=line=>{
   Say(line);
   var m=Regex.Match(line,@"^(\d+) of (\d+) in the pipeline library in ");
   if(m.Success){stored=int.Parse(m.Groups[1].Value);attempted=int.Parse(m.Groups[2].Value);}
- });
+ };
+ var start=PipelinePlan("preload",empty);
+ start.EnvironmentVariables["VICTORY_WARM_DIRECT"]=AllKnown?"0":"1";
+ int rc=Execute(start,false,report);
+ if(rc!=0&&!AllKnown){
+  Say("The direct warm could not finish. Retrying with isolated pipeline workers.");
+  stored=attempted=-1;
+  start=PipelinePlan("preload",empty);start.EnvironmentVariables["VICTORY_WARM_DIRECT"]="0";
+  rc=Execute(start,false,report);
+ }
  if(rc!=0)throw new IOException("Pipeline preparation exited with code "+rc+". See the session log for the runtime error.");
  if(stored<0)throw new IOException("Victory did not report the pipeline library result. See the session log.");
- Say(stored==attempted?String.Format("Startup library: {0:N0} of {1:N0} loading/slow recipes available. Driver preparation is reported separately above.",stored,attempted):String.Format("Startup library: {0:N0} of {1:N0} loading/slow recipes available. Driver preparation is reported separately above. Some pipelines could not be prepared; see this session’s log.",stored,attempted));
+ Say(stored==attempted?String.Format("Startup library: {0:N0} of {1:N0} loading/slow recipes available. For details, see the preparation log.",stored,attempted):String.Format("Startup library: {0:N0} of {1:N0} loading/slow recipes available. For details, see the preparation log. Some pipelines could not be prepared; see this session’s log.",stored,attempted));
  }finally{Directory.Delete(empty);}}
  internal void Shaders(bool rebuild,string source){var files=new List<string>();string archive=Path.Combine(Game,"shaders.rpf");if(String.IsNullOrWhiteSpace(source)){if(File.Exists(archive))files.Add(archive);files.AddRange(Directory.GetFiles(Game,"*.exe"));files.AddRange(Directory.GetFiles(Game,"*.dll"));foreach(var ext in new[]{"*.sgd5","*.dxbc"})files.AddRange(Directory.GetFiles(Game,ext,SearchOption.AllDirectories));}else files.AddRange(Directory.GetFiles(source,"*",SearchOption.AllDirectories));if(files.Count==0)throw new IOException("No shader inputs found.");string tmp=Directory.CreateDirectory(Path.Combine(Home,"inputs-"+Guid.NewGuid().ToString("N"))).FullName;try{if(files.Contains(archive)&&new FileInfo(archive).Length<int.MaxValue){var parts=SplitArchive(archive,tmp,ShaderWorkers.Capacity());if(parts.Count>1){files.Remove(archive);files.AddRange(parts);}}if(rebuild)Rotate(Path.Combine(Cache,"shaders"));var batches=new List<string[]>();var batch=new List<string>();int length=0;int perBatch=Math.Min(64,(files.Count+ShaderWorkers.Capacity()-1)/ShaderWorkers.Capacity());foreach(string f in files.OrderByDescending(f=>new FileInfo(f).Length)){if(batch.Count>0&&(length+f.Length>22000||batch.Count>=perBatch)){batches.Add(batch.ToArray());batch.Clear();length=0;}batch.Add(f);length+=f.Length+3;if(!String.IsNullOrEmpty(Path.GetDirectoryName(f))&&(Path.GetDirectoryName(f)==tmp||new FileInfo(f).Length>1048576)){batches.Add(batch.ToArray());batch.Clear();length=0;}}if(batch.Count>0)batches.Add(batch.ToArray());if(batches.Count==1&&files.Count>1)batches=files.Select(f=>new[]{f}).ToList();ShaderWorkers.Compile(this,batches,tmp,ShaderWorkers.Capacity(),files.Any(f=>new FileInfo(f).Length>1048576));}finally{Directory.Delete(tmp,true);}}
  // Use Victory's SGD5 size checks. Split after complete records only. Leave mixed raw-DXBC carriers intact.

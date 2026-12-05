@@ -7080,6 +7080,9 @@ impl<'a> Lower<'a> {
                     for i in *start..*end {
                         self.inst(*block, i)?;
                     }
+                    // A queued sampled mark can name an index defined only in
+                    // this callback. Emit it before leaving the callback CFG.
+                    self.flush_block_marks();
                     self.cur
                 }
                 CallbackKind::Blocks { blocks, merge_block } => {
@@ -7137,6 +7140,7 @@ impl<'a> Lower<'a> {
                             if let Some(end) =
                                 self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end)
                             {
+                                self.flush_block_marks();
                                 for j in i + 1..end {
                                     let inst = &p.blocks[b].insts[j];
                                     if super::whole_wave_side_effect(inst) {
@@ -7149,6 +7153,7 @@ impl<'a> Lower<'a> {
                             }
                             i += 1;
                         }
+                        self.flush_block_marks();
                         // (as `run`: after the exit, which a meet may move on)
                         self.exit(b)?;
                         self.tail[b] = Some(self.cur);

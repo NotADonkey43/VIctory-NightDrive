@@ -539,8 +539,13 @@ pub fn has_scoped_library(root: &Path) -> bool {
 }
 
 /// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+pub fn keep_library() -> bool {
+    super::library::save_report(true)
+}
+
+/// Names the driver actually loaded or stored on this worker, not just made.
+pub fn warmed_names(f: impl FnOnce()) -> Vec<String> {
+    super::library::warmed_names(f)
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

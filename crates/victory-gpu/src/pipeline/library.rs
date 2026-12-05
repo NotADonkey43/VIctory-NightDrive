@@ -935,9 +935,25 @@ fn never_load() -> bool {
 }
 
 thread_local! {
+    static WARM_NAMES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+
     /// While [`name_only`] runs on this thread: the first name [`pipeline`]
     /// was asked for (inside `Some`), and nothing is loaded or made.
     static NAME_ONLY: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn warmed_names(f: impl FnOnce()) -> Vec<String> {
+    WARM_NAMES.with(|names| *names.borrow_mut() = Some(Vec::new()));
+    f();
+    WARM_NAMES.with(|names| names.borrow_mut().take().unwrap_or_default())
+}
+
+fn note_warmed(name: &str) {
+    WARM_NAMES.with(|names| {
+        if let Some(names) = names.borrow_mut().as_mut() {
+            names.push(name.to_owned());
+        }
+    });
 }
 
 /// Puts this thread back to making pipelines, even when `f` panics.
@@ -1040,6 +1056,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            note_warmed(name);
             note_live(&wide, &pso);
             LOAD_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::host::trail(|| {
@@ -1070,14 +1087,20 @@ pub(crate) fn pipeline(
     note_live(&wide, &pso);
     let _all = one_call();
     match library.saving.try_read() {
-        Ok(_stores) => store(library, &wide, &pso),
+        Ok(_stores) => {
+            if store(library, &wide, &pso) {
+                note_warmed(name);
+            }
+        }
         // A save is writing the library out: stored after it ([`store_later`]).
         Err(std::sync::TryLockError::WouldBlock) if store_later() => {
             LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
         }
         Err(_) => {
             let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            store(library, &wide, &pso);
+            if store(library, &wide, &pso) {
+                note_warmed(name);
+            }
         }
     }
     Ok(pso)
@@ -1153,13 +1176,15 @@ pub(crate) fn save_while_busy() {
 }
 
 /// Stores `pso` as `name`; the caller holds `library.saving` for reading.
-fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
+fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) -> bool {
     let _call = call("store", &name.to_string());
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+    let stored = unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok();
+    if stored {
         library.added.fetch_add(1, Ordering::Relaxed);
     }
+    stored
 }
 
 /// Whether a pipeline made while a save writes the library out is stored
@@ -1204,9 +1229,13 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    save_report(now);
+}
+
+pub(crate) fn save_report(now: bool) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return };
+    let Some(dir) = DIR.get() else { return false };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1214,7 +1243,7 @@ pub(crate) fn save(now: bool) {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         }
     };
     let every = if crate::residency::pressured() {
@@ -1231,7 +1260,7 @@ pub(crate) fn save(now: bool) {
             if library().is_some_and(|library| library.added.load(Ordering::Relaxed) > 0) {
                 follow_up(held);
             }
-            return;
+            return false;
         }
     }
     *last = Some(std::time::Instant::now());
@@ -1247,6 +1276,7 @@ pub(crate) fn save(now: bool) {
             follow_up(every);
         }
     }
+    let persisted = library.is_some_and(|l| l.added.load(Ordering::Relaxed) == 0) && saved.is_ok();
     let bytes = match saved {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1255,7 +1285,7 @@ pub(crate) fn save(now: bool) {
         }
     };
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
-        return;
+        return persisted;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1279,6 +1309,7 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+    persisted
 }
 
 /// How long [`save`] holds a save back: what is left of the interval since the
