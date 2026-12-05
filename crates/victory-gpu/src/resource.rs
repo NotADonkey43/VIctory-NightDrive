@@ -2439,7 +2439,7 @@ pub(crate) fn host_made<'a>(
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
 /// the adapter does not report one): up to 2 GiB, capped at a quarter of the
-/// reported budget so 4–6 GiB cards do not bypass the budget check early.
+/// reported budget so 4â€“6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
@@ -3370,12 +3370,62 @@ fn empty_working_set() -> bool {
 /// Unlike `VICTORY_TEXTURE_BUDGET_MB` it never refuses a new copy: at 5,000
 /// that limit turned the cafe black (run f-l12: 4,731 passes made none for
 /// lack of room) while copies idle for seconds stayed.
-pub(crate) fn soft_budget() -> Option<u64> {
+///
+/// This is only the floor now: [`soft_budget`] raises it to the room the card
+/// actually has, so a flat number cannot strand VRAM on a big card.
+fn soft_budget_asked() -> Option<u64> {
     static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *SOFT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
         (mb > 0).then_some(mb << 20)
     })
+}
+
+/// Whether the soft budget grows past what was asked for while the card has
+/// room (`VICTORY_TEXTURE_SOFT_ADAPTIVE=0` turns that off, leaving the flat
+/// limit as it was).
+///
+/// This affects only idle texture eviction, not the admission limit in `room`.
+/// Extra headroom can raise the configured sweep threshold; a lower headroom
+/// estimate does not override an explicitly configured floor.
+fn soft_adaptive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SOFT_ADAPTIVE").is_none_or(|v| v != "0"))
+}
+
+/// The configured sweep threshold, raised to the estimate of additional
+/// room when that is larger. The texture queue still controls admission.
+pub(crate) fn soft_budget(memory: Option<[u64; 4]>) -> Option<u64> {
+    let asked = soft_budget_asked();
+    let Some([budget, used, ..]) = memory else {
+        return asked;
+    };
+    if !soft_adaptive() {
+        return asked;
+    }
+    // What the room test would let textures take: the same terms as
+    // [`room`]'s `queue_use` weighed against its line.
+    let line = room_line(budget)
+        .saturating_sub(face_headroom_bytes())
+        .saturating_sub(crate::shadow::card_room_kept())
+        .saturating_sub(targets_room_kept(memory));
+    let headroom = soft_headroom(line, used, crate::pool::texture_room());
+    match asked {
+        // Asked for: the copies may use what was asked for, or the room the
+        // card has, whichever is more. (Never less: the switch stays a floor.)
+        Some(asked) => Some(asked.max(headroom)),
+        // Nothing asked for: the room the card has.
+        None => Some(headroom),
+    }
+}
+
+/// The bytes host copies of textures may reach before idle ones are swept,
+/// from the room the queue would admit (`line`), the card's memory `used` as
+/// the system counts it, and `free_in_blocks` of it lying in texture blocks
+/// nothing occupies.
+#[cfg(any(windows, test))]
+fn soft_headroom(line: u64, used: u64, free_in_blocks: u64) -> u64 {
+    line.saturating_sub(used.saturating_sub(free_in_blocks))
 }
 
 /// Idle time of a copy that may go past the soft budget.
@@ -3467,7 +3517,7 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+    let (idle_ms, most) = match soft_budget(memory).or_else(|| dynamic_texture_cap(memory)) {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));
@@ -5926,7 +5976,7 @@ pub(crate) fn placed_copied() -> bool {
 /// The subresource of a host copy that holds title subresource `sub` of a
 /// texture of `levels` levels a slice, when the copy begins at title level
 /// `base` ([`HostTexture::base`]: held levels) and holds
-/// `host_levels` levels a slice: level − base of the same array and plane
+/// `host_levels` levels a slice: level âˆ’ base of the same array and plane
 /// slice. `None`
 /// where the copy does not hold that level (below its base, or past its
 /// last level).
@@ -5952,7 +6002,7 @@ pub(crate) fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_
 /// title's ([`same_extent`]). `None`: no copy, or the copy does not hold
 /// that level (a copy made into it would be one D3D12 refuses: the list
 /// does not close, 0x80070057). Title level L of a copy that begins at
-/// level B is its level L − B, not L.
+/// level B is its level L âˆ’ B, not L.
 #[cfg(windows)]
 pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
     use windows::core::Interface;
@@ -8555,6 +8605,30 @@ float4 lit() : SV_Target { return 1.0; }
         // Never asked for (no copy made yet) or asked for lately.
         assert!(!streamed_out_candidate(true, true, 0, true, false));
         assert!(!streamed_out_candidate(true, true, 7, false, false));
+    }
+
+    /// Check the headroom estimate against representative DXGI budget, usage,
+    /// free texture blocks and reserved buffer and render-target space.
+    #[test]
+    fn the_soft_budget_follows_the_room_the_card_has() {
+        const MB: u64 = 1 << 20;
+        // The room line less what stays kept for targets and card copies.
+        // (The face headroom is left out here: it is read from the
+        // environment and so is not a constant of this test.)
+        let line = 14_459 * MB - 580 * MB - 961 * MB;
+        // 10,114 MB in use with 130 MB of it free in texture blocks.
+        let room = soft_headroom(line, 10_114 * MB, 130 * MB);
+        assert_eq!(room, line - 9_984 * MB);
+        assert_eq!(room, 2_934 * MB);
+        // The copies the run held, and the point: they were not under the
+        // soft budget's 3,000 MB in a way more headroom would have changed.
+        assert!(2_980 * MB > room);
+        // A card with no room left has no headroom, whatever its blocks say.
+        assert_eq!(soft_headroom(12_000 * MB, 13_000 * MB, 0), 0);
+        // The free bytes in blocks count as room, not as use.
+        assert_eq!(soft_headroom(12_000 * MB, 12_000 * MB, 400 * MB), 400 * MB);
+        // As the card fills the headroom shrinks, and never goes negative.
+        assert!(soft_headroom(line, 12_000 * MB, 0) < room);
     }
 
     #[test]

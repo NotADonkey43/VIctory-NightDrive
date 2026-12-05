@@ -2151,6 +2151,38 @@ mod tests {
         assert_eq!(super::list_number(""), None);
     }
 
+    /// A range whose 64 KiB piece fails is counted by the 4 KiB pieces that
+    /// succeed, once each: the larger piece's failed read must not add the
+    /// bytes the smaller ones then read again, or a texture is reported as
+    /// more present than it is.
+    #[test]
+    fn a_failed_piece_counts_the_bytes_that_are_there_once() {
+        use windows_sys::Win32::System::Memory::*;
+        const K: usize = 4 << 10;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: a reservation of ours; only committed pages are written.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!at.is_null());
+            // The first 16 KiB of the first 64 KiB block, and the last 4 KiB
+            // of the second: the rest is not there.
+            let last = BLOCK + 15 * K;
+            for (from, len) in [(0usize, 16 * K), (last, K)] {
+                assert!(!VirtualAlloc(at.add(from).cast(), len, MEM_COMMIT, PAGE_READWRITE).is_null());
+                at.add(from).write_bytes(0x5a, len);
+            }
+            // The first block fails whole, so its 4 KiB pieces are tried: four
+            // are there. The second fails too, and one piece of it is there.
+            let mut out = vec![0x77u8; 2 * BLOCK];
+            assert_eq!(super::read_there(at, &mut out), 17 * K);
+            assert!(out[..16 * K].iter().all(|&b| b == 0x5a));
+            assert!(out[16 * K..BLOCK].iter().all(|&b| b == 0));
+            assert!(out[BLOCK..last].iter().all(|&b| b == 0));
+            assert!(out[last..].iter().all(|&b| b == 0x5a));
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// What is there of a range some of whose pages are not: those bytes,
     /// counted, and zeros for the rest, whatever the buffer held.
     #[test]
@@ -14193,33 +14225,53 @@ fn front_sift() -> bool {
 /// [`front_sift`]: filters `(span_idx, from, to)` entries in parallel using
 /// 64-item scoped chunks and a pre-snapshotted `ahead` list (zero `Arc<Shadow>`
 /// clones and zero journal locks per span), preserving order in place.
+///
+/// Each chunk is a range of `dirty` apart from every other, so the marks go
+/// into a plain `bool` slice split by chunk: no atomic store per span, and a
+/// buffer kept between flushes rather than a `Vec` made for each (a flush of
+/// this run's 17,754 spans ran 37 times a frame).
 fn sift_indexed(
     dirty: &mut Vec<(usize, usize, usize)>,
     spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
     ahead: &[(usize, usize)],
 ) {
-    use std::sync::atomic::AtomicBool;
     const SIFT_CHUNK: usize = 64;
-    let keep: Vec<AtomicBool> = (0..dirty.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(dirty.len(), SIFT_CHUNK, &|lo, hi| {
-        for i in lo..hi {
-            let (idx, from, to) = dirty[i];
-            if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
-                keep[i].store(true, Ordering::Relaxed);
+    /// The marks of a sift, shared with the threads as their chunks alone.
+    struct Marks(*mut bool);
+    // SAFETY: every thread writes only the marks of its own chunk, and the
+    // chunks `wide_each_scoped` hands out are apart from one another.
+    unsafe impl Sync for Marks {}
+    thread_local! {
+        /// The marks of the last sift, kept for the next (`false`: the span
+        /// it stands for was not dirty, or was before).
+        static MARKS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    MARKS.with(|marks| {
+        let mut keep = marks.borrow_mut();
+        keep.clear();
+        keep.resize(dirty.len(), false);
+        let shared = Marks(keep.as_mut_ptr());
+        let marks_at = &shared;
+        let entries: &[(usize, usize, usize)] = dirty;
+        crate::shadow::wide_each_scoped(entries.len(), SIFT_CHUNK, &move |lo, hi| {
+            // SAFETY: this chunk's marks alone; no other thread has them.
+            let mine = unsafe { std::slice::from_raw_parts_mut(marks_at.0.add(lo), hi - lo) };
+            for (mark, &(idx, from, to)) in mine.iter_mut().zip(&entries[lo..hi]) {
+                *mark = !spans[idx].0.nothing_new_with(ahead, from, to - from);
             }
+        });
+        let all = dirty.len();
+        let mut idx = 0usize;
+        dirty.retain(|_| {
+            let keep_one = keep[idx];
+            idx += 1;
+            keep_one
+        });
+        let skipped = (all - dirty.len()) as u64;
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }
     });
-    let all = dirty.len();
-    let mut idx = 0usize;
-    dirty.retain(|_| {
-        let keep_one = keep[idx].load(Ordering::Relaxed);
-        idx += 1;
-        keep_one
-    });
-    let skipped = (all - dirty.len()) as u64;
-    if skipped != 0 {
-        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-    }
 }
 
 /// [`flush_sift`]: filters out unchanged spans in parallel
@@ -15355,15 +15407,19 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut read_part = |at: usize, n: usize| {
+    // Reads `n` bytes at `at` into `dst`, and answers how many were there:
+    // whole, then by 64 KiB pieces, then by 4 KiB ones, zeroing what is not.
+    let mut read_part = |at: usize, n: usize| -> usize {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
-            got += n;
-            return;
+            return n;
         }
         // (What failed may have written its first pages.)
         piece.fill(0);
+        let mut got = 0;
+        // (Each piece counted once: a failed read of a larger piece already
+        // wrote some of what the smaller ones now read again, and adding
+        // both counts bytes that are there only once.)
         for_pieces(at, n, 64 << 10, |from, n| {
             let piece = &mut dst[from - start..from - start + n];
             if read_into(from as *const u8, piece) {
@@ -15380,20 +15436,22 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
                 }
             });
         });
+        got
     };
+    let mut got = 0;
     let mut next = start;
     let runs = crate::inplace::shown_runs(start, len);
     for (at, n) in runs {
         // The view map only covers physical views. Ordinary committed
         // memory may occupy any gap, including before the first view.
         if at > next {
-            read_part(next, at - next);
+            got += read_part(next, at - next);
         }
-        read_part(at, n);
+        got += read_part(at, n);
         next = at + n;
     }
     if next - start < len {
-        read_part(next, len - (next - start));
+        got += read_part(next, len - (next - start));
     }
     got
 }

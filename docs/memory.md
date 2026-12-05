@@ -551,6 +551,16 @@ message in the log only.
   (`VICTORY_LAND_GPU_DIFF`), and the whole 1277 MiB pool in card memory
   (`VICTORY_CARD_WC_POOL`).
 
+### Night Drive: reduce redundant heap checks and texture refresh work
+
+The heap write watch walks only the blocks intersecting the queried range.
+Unqueried marks remain pending. The list refresh sift reuses its scratch
+buffer instead of allocating a vector of atomics per flush. Partial reads no
+longer report the same bytes twice while falling back to smaller reads. The
+soft texture sweep can use additional headroom without changing the admission
+limit. A gameplay speedup has not been measured in a controlled comparison.
+`VICTORY_HEAP_WATCH_ALL=1` restores the whole-heap walk for that comparison.
+
 ## See also
 
 - [unified-memory-audit.md](unified-memory-audit.md) and

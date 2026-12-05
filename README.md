@@ -25,7 +25,7 @@ A Windows launcher and tuned build of the VIctory / SandBar compatibility runtim
 
 ## Performance
 
-**30–50 FPS with minimal texture pop-in** was observed in a local playthrough on a GeForce RTX 5070 Ti using the tuned Balanced preset, Series X at 1440p, DLSS Balanced (model L), and frame generation off. That's the tuning result that replaced the old Balanced preset. It isn't a controlled stock-SandBar comparison, a guaranteed frame rate, or a measured percentage uplift. Scene, hardware, available memory, and cache state all matter.
+**30–50 FPS with minimal texture pop-in** was observed in a local playthrough on a GeForce RTX 5070 Ti using the tuned Balanced preset, Series X at 1440p, DLSS Balanced (model L), and frame generation off. That result was on an earlier Night Drive build; it is not a benchmark of the latest memory changes. It isn't a controlled stock-SandBar comparison, a guaranteed frame rate, or a measured percentage uplift. Scene, hardware, available memory, and cache state all matter.
 
 For a fair comparison, prepare each profile's cache, then play the same save and route. Compare frame rate, stutter, and how quickly textures appear after the initial graphics work settles. SandBar's own measurements are in its separate [memory notes](docs/memory.md#measured-results), not Night Drive benchmark results.
 

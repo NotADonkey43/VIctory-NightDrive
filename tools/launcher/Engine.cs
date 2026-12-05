@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 internal sealed class Engine {
  internal static readonly string Root=AppDomain.CurrentDomain.BaseDirectory, Runtime=RuntimeStore.Locate(), Exe=Path.Combine(Runtime,"victory.exe");
- internal const string Pin="68C89177DAEA2D0EB4F8F22F7EB6A6128AA36E8224F99BC6C34FC36469152C2F";
+ internal const string Pin="CA720E327F860760DE39AA09B3B33A2A7C8C83172AA0FEA447817EF34C9B8C19";
  internal readonly string Home, Game, Cache; internal readonly bool Stock; internal readonly Dictionary<string,string> Env; internal readonly Action<string> Log; readonly object gate=new object(); readonly string logFile;
  internal Engine(string game,string home,Action<string> log,bool stock=false) { Stock=stock; Game=Path.GetFullPath(game);Home=home;Cache=Path.Combine(home,"cache");Directory.CreateDirectory(Home);Directory.CreateDirectory(Cache);Log=log;logFile=Path.Combine(Home,"session-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log"); Env=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase); if(!Stock)foreach(string line in File.ReadAllLines(Path.Combine(Root,"defaults.ini")))Option(line); Env["VICTORY_HOME"]=Home;Env["VICTORY_DATA_DIR"]=Path.Combine(SharedGameData.Root(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(Home))),Path.GetFileName(Home)),"data");Env["VICTORY_CACHE_DIR"]=Cache;Env["VICTORY_GAME_DIR"]=Game;Env["VICTORY_STREAMLINE_DIR"]=Path.Combine(Runtime,"streamline");Env["VICTORY_DXC"]=Runtime;Env["VICTORY_DXIL"]=Path.Combine(Runtime,"dxil.dll");Env["NO_COLOR"]="1"; }
  internal void Option(string line){if(String.IsNullOrWhiteSpace(line)||line.TrimStart().StartsWith("#"))return;int n=line.IndexOf('=');if(n<1||!Regex.IsMatch(line.Substring(0,n),@"^VICTORY_[A-Z0-9_]+$"))throw new ArgumentException("Expected VICTORY_NAME=value: "+line);Env[line.Substring(0,n)]=line.Substring(n+1);}
@@ -33,7 +33,9 @@ internal sealed class Engine {
  internal string Label(){return String.Format("{0:N0} recipes · {1:N0} ready · {2:N0} builds left · {3:N0} skipped",Known,Done,Remaining,Bad);}}
  internal bool AllKnown;
  internal string[] Scoped(params string[] args){return AllKnown?args.Concat(new[]{"--all"}).ToArray():args;}
- internal QueueInfo Preview(){var start=Plan(Scoped("pipeline-status","--runtime",Exe));QueueInfo q=null;var diag=new StringBuilder();int rc=Execute(start,false,s=>{var m=Regex.Match(s,@"^PLAN (\d+) (\d+) (\d+) (\d+) ([a-f0-9]+)$");lock(diag){if(m.Success)q=new QueueInfo{Known=int.Parse(m.Groups[1].Value),Done=int.Parse(m.Groups[2].Value),Bad=int.Parse(m.Groups[3].Value),Remaining=int.Parse(m.Groups[4].Value),Fingerprint=m.Groups[5].Value};else diag.AppendLine(s);}});if(rc!=0||q==null)throw new IOException("Could not inspect pipeline queue: "+diag.ToString());return q;}
+ // Only pipeline preparation and its preview use library-backed receipts.
+ internal ProcessStartInfo PipelinePlan(params string[] args){var start=Plan(Scoped(args));start.EnvironmentVariables["VICTORY_WARM_SHARED"]="1";return start;}
+ internal QueueInfo Preview(){var start=PipelinePlan("pipeline-status","--runtime",Exe);QueueInfo q=null;var diag=new StringBuilder();int rc=Execute(start,false,s=>{var m=Regex.Match(s,@"^PLAN (\d+) (\d+) (\d+) (\d+) ([a-f0-9]+)$");lock(diag){if(m.Success)q=new QueueInfo{Known=int.Parse(m.Groups[1].Value),Done=int.Parse(m.Groups[2].Value),Bad=int.Parse(m.Groups[3].Value),Remaining=int.Parse(m.Groups[4].Value),Fingerprint=m.Groups[5].Value};else diag.AppendLine(s);}});if(rc!=0||q==null)throw new IOException("Could not inspect pipeline queue: "+diag.ToString());return q;}
  internal string StarterPack { get { return Path.Combine(Root,"starter-pipelines.vrecipe"); } }
  internal bool CanAddRecipePack { get { var dir=Path.Combine(Cache,"pipelines");return !File.Exists(Path.Combine(dir,"known-pipelines.bin"))&&!File.Exists(Path.Combine(dir,"known-shaders.bin")); } }
  internal void RecipePack(bool import,string file) {
@@ -44,7 +46,8 @@ internal sealed class Engine {
  internal void AddStarterPack(){if(CanAddRecipePack&&File.Exists(StarterPack))RecipePack(true,StarterPack);}
  internal void Pipelines(bool rebuild){string dir=Path.Combine(Cache,"pipelines");string book=Path.Combine(dir,"known-pipelines.bin");if(!File.Exists(book)||new FileInfo(book).Length==0)throw new InvalidOperationException("No recorded pipeline recipes yet. Play a scene first, then return here to warm its pipelines.");if(rebuild){Rotate(Path.Combine(dir,"adapters"));Rotate(Path.Combine(dir,"host-pipelines.bin"));Rotate(Path.Combine(dir,"host-pipelines.preloaded"));Rotate(Path.Combine(dir,"host-pipelines.next"));Rotate(Path.Combine(dir,"warm-done.txt"));}string empty=Directory.CreateDirectory(Path.Combine(Home,"empty-"+Guid.NewGuid().ToString("N"))).FullName;try{
  int stored=-1,attempted=-1;
- int rc=Run(Scoped("preload",empty),false,line=>{
+ int rc=Execute(PipelinePlan("preload",empty),false,line=>{
+  Say(line);
   var m=Regex.Match(line,@"^(\d+) of (\d+) in the pipeline library in ");
   if(m.Success){stored=int.Parse(m.Groups[1].Value);attempted=int.Parse(m.Groups[2].Value);}
  });

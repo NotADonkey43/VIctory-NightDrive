@@ -629,6 +629,33 @@ fn adapter_dir(root: &Path, adapter: &DXGI_ADAPTER_DESC1) -> PathBuf {
     ))
 }
 
+/// Only this device's persisted library backs portable warm receipts. The
+/// legacy root file is a load fallback, not where this build saves receipts.
+pub(super) fn has_scoped_file(root: &Path) -> bool {
+    let Some(adapter) = crate::host::host().and_then(|host| device_adapter(&host.device)) else { return false };
+    scoped_file_exists(&adapter_dir(root, &adapter))
+}
+
+fn scoped_file_exists(dir: &Path) -> bool {
+    [NEXT_FILE, LIBRARY_FILE].iter().any(|name| {
+        dir.join(name).metadata().is_ok_and(|file| file.is_file() && file.len() > 0)
+    })
+}
+
+#[test]
+fn warm_receipts_require_a_nonempty_library_in_the_selected_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let selected = root.path().join("selected");
+    let other = root.path().join("other");
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join(LIBRARY_FILE), b"library").unwrap();
+    std::fs::write(selected.join(LIBRARY_FILE), []).unwrap();
+    assert!(!scoped_file_exists(&selected));
+    std::fs::write(selected.join(NEXT_FILE), b"pending library").unwrap();
+    assert!(scoped_file_exists(&selected));
+}
+
 fn read_scoped(dir: &Path) -> std::io::Result<Option<Blob>> {
     let path = dir.join(LIBRARY_FILE);
     let next = dir.join(NEXT_FILE);

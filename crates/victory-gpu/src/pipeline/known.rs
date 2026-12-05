@@ -533,6 +533,11 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// Whether this adapter has a saved pipeline library to back shared warm receipts.
+pub fn has_scoped_library(root: &Path) -> bool {
+    super::library::has_scoped_file(root)
+}
+
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);

@@ -575,13 +575,26 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
-/// Tells the write watch of the heap's blocks written through our view since
-/// it was last told: before any answer it gives about title memory
-/// (`crate::watch`), so that a host copy of the buffer the heap shares
-/// memory with takes them again.
+/// Tells the write watch of the heap's blocks in `[start, end)` written
+/// through our view since it was last told: before any answer it gives about
+/// title memory (`crate::watch`), so that a host copy of the buffer the heap
+/// shares memory with takes them again.
+///
+/// Only those blocks: a block no write has touched since was told already,
+/// or never written, and its `PUBLISHED` bit answers for it either way. A
+/// block's mark stays set until someone asks about that block, so a write
+/// this range does not cover is told when the range that does cover it asks
+/// - nothing is lost by asking about part of the heap.
+///
+/// Asking about the whole heap each time instead is what made the asking
+/// cost more than the copies it spares: a round of the sync clears the slots
+/// and marks of the blocks it takes ([`take`]) but not [`Cells::any`], and
+/// nothing else clears that, so once the heap has been written through our
+/// view even once the whole of it is walked for every span of every flush
+/// (17,754 spans in the 2026-12-04 run, 160 blocks each).
 #[inline]
-pub(crate) fn tell_watch() {
-    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 || CELLS.any.swap(0, AcqRel) == 0 {
+pub(crate) fn tell_watch(start: usize, end: usize) {
+    if !HOOKED.load(Relaxed) || CELLS.any.load(Relaxed) == 0 || start >= end {
         return;
     }
     let (base, len) = heap();
@@ -590,32 +603,52 @@ pub(crate) fn tell_watch() {
     if len == 0 || told.is_null() {
         return;
     }
+    // The blocks `[start, end)` touches, inside the heap. `VICTORY_HEAP_WATCH_ALL=1`
+    // walks the whole heap as it did before 2026-12-05, for an A/B on the same
+    // cache and save: the two differ in nothing else.
+    let blocks = len.div_ceil(BLOCK);
+    let (from, to) = if watch_all() {
+        (base, base.saturating_add(blocks * BLOCK))
+    } else {
+        (start.max(base), end.min(base.saturating_add(blocks * BLOCK)))
+    };
+    if from >= to {
+        return;
+    }
     let count = len / SLOT;
-    for block in 0..len.div_ceil(BLOCK) {
+    for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
         // SAFETY: the table is leaked, as long as the length says.
         let mark = unsafe { &*told.add(block * LINE) };
-        if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
-            // The 4 KiB parts written: slots noted and not yet taken by a
-            // round of the sync, and those it took since (`take`). None
-            // found: the block whole, as before.
-            let mut parts = taken_parts(base, block);
-            if !slots.is_null() {
-                parts |= parts_of_slots(block, count, |slot| {
-                    // SAFETY: the table is leaked, `count` slots long, and
-                    // `slot` is below `count`.
-                    let state = unsafe { (*slots.add(slot)).load(Acquire) };
-                    state != 0
-                });
-            }
-            if parts_told() && parts != 0 {
-                crate::watch::written_beside_parts(base + block * BLOCK, parts);
-                COUNTS[TOLD_PARTS].fetch_add(u64::from(parts.count_ones()), Relaxed);
-            } else {
-                crate::watch::written_beside(base + block * BLOCK);
-            }
-            COUNTS[TOLD].fetch_add(1, Relaxed);
+        if mark.load(Relaxed) == 0 || mark.swap(0, AcqRel) == 0 {
+            continue;
         }
+        // The 4 KiB parts written: slots noted and not yet taken by a round
+        // of the sync, and those it took since (`take`). None found: the
+        // block whole, as before.
+        let mut parts = taken_parts(base, block);
+        if !slots.is_null() {
+            parts |= parts_of_slots(block, count, |slot| {
+                // SAFETY: the table is leaked, `count` slots long, and
+                // `slot` is below `count`.
+                let state = unsafe { (*slots.add(slot)).load(Acquire) };
+                state != 0
+            });
+        }
+        if parts_told() && parts != 0 {
+            crate::watch::written_beside_parts(base + block * BLOCK, parts);
+            COUNTS[TOLD_PARTS].fetch_add(u64::from(parts.count_ones()), Relaxed);
+        } else {
+            crate::watch::written_beside(base + block * BLOCK);
+        }
+        COUNTS[TOLD].fetch_add(1, Relaxed);
     }
+}
+/// Whether [`tell_watch`] walks the whole heap whatever range it is asked
+/// about (`VICTORY_HEAP_WATCH_ALL=1`): the way it was before 2026-12-05, kept
+/// so an A/B on the same cache and save differs in nothing else.
+fn watch_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| crate::asked_for!("VICTORY_HEAP_WATCH_ALL"))
 }
 
 /// The 4 KiB parts of a block.
@@ -1260,6 +1293,34 @@ mod tests {
         assert_eq!(take(start as u64).unwrap(), []);
         let_go(start as u64);
         assert_eq!(heap().1, 0);
+    }
+
+    /// Telling the watch takes the mark of the block asked about and of no
+    /// other, so a write a range does not cover is still there for the range
+    /// that does: the walk a flush does is bounded by what it asks about.
+    #[test]
+    fn telling_the_watch_takes_only_the_blocks_asked_about() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x7_2000_0000usize;
+        let _heap = Adopted::new(start, 3 * SLOTS_A_BLOCK.max(64));
+        // (The switch that makes `tell_watch` look at all: `HOOKED`, set by
+        // adoption on a run, and `CELLS.any`, set by every note.)
+        let was_hooked = HOOKED.swap(true, Acquire);
+        let block = |n: usize| start + n * BLOCK;
+        note(block(1), 32, RECORD);
+        CELLS.any.store(1, Release);
+        // A range in block 0 takes nothing: the write in block 1 stays.
+        tell_watch(start, block(1));
+        let mark = |n: usize| unsafe { (*CELLS.told.load(Acquire).add(n * LINE)).load(Relaxed) };
+        assert_eq!(mark(0), 0);
+        assert_eq!(mark(1), 1);
+        // Its own range takes it.
+        tell_watch(block(1), block(1) + BLOCK);
+        assert_eq!(mark(1), 0);
+        // Nothing noted: no mark to take, and nothing to say.
+        tell_watch(start, block(3));
+        assert_eq!(mark(1), 0);
+        HOOKED.store(was_hooked, Release);
     }
 
     /// Records noted come out once, as runs within a block; slots noted as no

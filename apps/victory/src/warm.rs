@@ -186,9 +186,9 @@ fn plan(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, thes
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     // A shared mark means "stored in the library": without the library's file it is not trusted.
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
-    let library_there = !shared || library_dir.join(LIBRARY_FILE).is_file();
+    let library_there = !shared || known::has_scoped_library(&library_dir);
     if !library_there {
-        println!("VICTORY_WARM_SHARED: no {LIBRARY_FILE} in {}, earlier marks do not count", library_dir.display());
+        println!("VICTORY_WARM_SHARED: no saved pipeline library for the selected adapter in {}, earlier marks do not count", library_dir.display());
     }
     let done = if library_there { done_names(&listed, &marks) } else { HashSet::new() };
     // `--again` and `VICTORY_WARM_BAD=0`: those that ended a process are tried again too.
@@ -334,9 +334,6 @@ fn plan(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, thes
     }
     Ok(())
 }
-
-/// The library's file in the pipelines folder (`pipeline/library.rs`).
-const LIBRARY_FILE: &str = "host-pipelines.bin";
 
 /// The folder that holds the library's file: `VICTORY_LIBRARY_DIR` when it names one (a
 /// library shared by several cache folders, as proposed upstream in #1583), else the

@@ -971,7 +971,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if is_kept() {
         return;
     }
-    crate::heap_hooks::tell_watch();
+    tell_watch_ranges(ranges);
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -1190,7 +1190,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    crate::heap_hooks::tell_watch();
+    tell_watch_ranges(ranges);
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -1358,7 +1358,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = journal().ahead.clone();
     // The ranges it asks about: those `ask_ahead` left, held until the
     // answers are in the journal.
-    crate::heap_hooks::tell_watch();
+    tell_watch_ranges(ranges);
     let owned_ranges = owned_snapshot();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -3179,11 +3179,28 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Tells the heap hooks' watch of every block the `ranges` touch
+/// ([`crate::heap_hooks::tell_watch`]), in one walk of what they cover.
+fn tell_watch_ranges(ranges: &[(usize, usize)]) {
+    let (mut from, mut to) = (usize::MAX, 0usize);
+    for &(start, end) in ranges {
+        if start < end {
+            from = from.min(start);
+            to = to.max(end);
+        }
+    }
+    if from < to {
+        crate::heap_hooks::tell_watch(from, to);
+    }
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
-    // (Blocks written through our view by the heap hooks are told first.)
-    crate::heap_hooks::tell_watch();
+    // (Blocks in `[start, end)` written through our view by the heap hooks
+    // are told first, this range's alone: a block no write has touched since
+    // was told already, and its bits answer for it.)
+    crate::heap_hooks::tell_watch(start, end);
     published_after_tell(start, end)
 }
 
@@ -3195,6 +3212,13 @@ fn published_after_tell(start: usize, end: usize) -> bool {
     // just be setting.)
     // (`PARTLY` too: a fault clears `PUBLISHED` before it opens a page, but
     // the bit says so at no cost.)
+    //
+    // A block the hooks wrote through our view keeps its guard (no fault
+    // opens it) and has its `PUBLISHED` cleared by `written_beside`, so the
+    // bit already answers "not as it was" for it: `tell_watch` taking the
+    // block's mark is what keeps that true, and walking the rest of the heap
+    // for every span of every flush is what made the asking cost more than
+    // the copies it spares.
     light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last) && !PARTLY.any(first, last)
 }
 
@@ -3796,8 +3820,9 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     if left_unguarded(no_guards(), || in_heaps(start, end), || in_card_pools(start, end)) {
         return Some(Vec::new());
     }
-    // (Blocks written through our view by the heap hooks are told first.)
-    crate::heap_hooks::tell_watch();
+    // (Blocks in `[start, end)` written through our view by the heap hooks
+    // are told first.)
+    crate::heap_hooks::tell_watch(start, end);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
