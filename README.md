@@ -9,23 +9,25 @@ A Windows launcher and tuned build of the VIctory / SandBar compatibility runtim
 1. Download the launcher ZIP from [Night Drive Releases](../../releases) and extract it into its own folder. Leave your game installation where it is.
 2. Open `VictoryLauncher.exe`. Choose **Find my game…** and select the folder containing `game_scarlett_master.exe` (supported build: 1.0.2.1).
 3. Choose **Cut down on stutter** to prepare shaders and known pipelines, or **Play without waiting** to get straight into the game. The first Play or preparation downloads and verifies the required Microsoft and NVIDIA components. If the x64 Visual C++ Redistributable is missing, Night Drive directs you to Microsoft.
-4. Start with **Victory custom → Balanced**. **SandBar defaults** is available for comparison; it uses SandBar's own settings on the same bundled executable. The profiles use separate graphics caches and share your saves.
+4. Start with **Victory custom → Quality**. **SandBar defaults** is available for comparison; it uses SandBar's own settings on the same bundled executable. The profiles use separate graphics caches and share your saves.
 
 ## What's different in Night Drive
 
 | Feature | What it does |
 | --- | --- |
 | **Guided setup and settings** | The home screen takes you from finding the game to playing. Graphics, memory, and compatibility controls have their own sections, with expert overrides available when needed. |
-| **Tuned Balanced preset** | Series X at 1440p, DLSS Balanced with model L, frame generation and ray tracing off. Includes tuned texture upload and memory settings and optional sparse NVMe backing (enabled in Balanced). |
-| **Batched DirectStorage** | The custom profile batches supported reads and decodes from completed native buffers without an extra compressed-data copy. This does not enable archive texture streaming. |
+| **Quality and Balanced presets** | Quality defaults to Series X at 1440p, DLSS Quality (model L), and 95% texture share. Balanced changes only resolution (1080p to 1440p), DLSS mode, and texture share (90%). Both start with ray tracing and frame generation off. |
+| **DirectStorage and sparse backing** | The presets use native DirectStorage without batching; batching is available separately. First-run setup can suggest sparse backing on a writable NVMe volume, and you can change or disable it in Memory & streaming. Neither option enables archive texture streaming. |
 | **Texture and upload handling** | Reuses upload memory only after the GPU is done, trims idle upload pools, and retires and requeues streamed-out textures. This builds on SandBar's GPU memory model rather than replacing it. |
 | **Graphics preparation** | Builds missing shaders and warms recorded pipelines against the active profile. **Smoother play** can warm the usual startup set or include everything Victory knows about. New or unsupported pipelines may still build during play. |
 | **Shareable recipe packs** | **Smoother play → Advanced** can export pipeline recipes and shader references without exporting game shader bytes. Night Drive resolves those references from a matching local installation. No starter pack ships in the current preview. **Back up privately** is for local use only. |
 | **Small download** | The preview ships the launcher, SandBar-based runtime, and native DirectStorage bridge, without vendor DLLs, saves, or graphics caches. Vendor components come from pinned, verified downloads. |
 
+Refresh batching and longer remap history were adapted from [VIctory-Hydra Stage 18](https://github.com/ToLIManl/VIctory-Hydra/releases/tag/stage18). Thanks to ToLIManl and the Hydra contributors.
+
 ## Performance
 
-**30–50 FPS with minimal texture pop-in** was observed in a local playthrough on a GeForce RTX 5070 Ti using the tuned Balanced preset, Series X at 1440p, DLSS Balanced (model L), and frame generation off. That result was on an earlier Night Drive build; it is not a benchmark of the latest memory changes. It isn't a controlled stock-SandBar comparison, a guaranteed frame rate, or a measured percentage uplift. Scene, hardware, available memory, and cache state all matter.
+There is no published Night Drive frame-rate benchmark for this preview. Some local runs showed worse gameplay performance than Quality Recovery despite matching logged settings; the cause is under investigation.
 
 For a fair comparison, prepare each profile's cache, then play the same save and route. Compare frame rate, stutter, and how quickly textures appear after the initial graphics work settles. SandBar's own measurements are in its separate [memory notes](docs/memory.md#measured-results), not Night Drive benchmark results.
 
