@@ -145,6 +145,19 @@ fn next_asking() -> u64 {
 /// few pages `crate::memory` itself had just written.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
+/// Counts the changes to [`OWNED`] (`own`, `disown`): a batched flush's
+/// snapshot of it is only trusted for a claim of ownership while this stands
+/// as it was when the snapshot was taken.
+///
+/// A snapshot that *misses* a range is safe: the flush falls back to
+/// [`writes`], which reads `OWNED` under its lock and finds it. A snapshot
+/// that *claims* a range given back since is not: `writes` would ask the
+/// kernel about it and the journal holds no note of what the kernel found
+/// there, so a copy answered from the journal alone would miss a write made
+/// through another view after the `disown`. One load per snapshot buys the
+/// difference.
+static OWNED_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
 /// before).
@@ -162,6 +175,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
+    OWNED_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -169,6 +183,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
+    OWNED_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
@@ -269,6 +284,135 @@ pub(crate) fn is_kept() -> bool {
 pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
     out.clear();
     out.extend_from_slice(&journal().ahead);
+}
+
+/// [`ahead_snapshot_into`] with the asking that stands for the ranges it
+/// took: the number `writes` answers with for a range inside one of them, so
+/// a batched apply can reuse it instead of counting a new asking per span.
+/// Read under the same `JOURNAL` lock as the ranges, so the two cannot
+/// disagree.
+pub(crate) fn ahead_snapshot_asked_into(out: &mut Vec<(usize, usize)>) -> u64 {
+    let j = journal();
+    out.clear();
+    out.extend_from_slice(&j.ahead);
+    j.ahead_asked
+}
+
+/// A batched flush's copy of [`OWNED`], with the [`OWNED_GENERATION`] it was
+/// taken at. Reused across flushes: the list is a handful of 64 MiB arenas,
+/// and making it anew per flush (37 flushes a frame in the 2026-12-04 shape)
+/// allocated on the submitting thread for a list that does not change.
+pub(crate) struct OwnedSnapshot {
+    ranges: Vec<(usize, usize)>,
+    generation: u64,
+}
+
+impl OwnedSnapshot {
+    pub(crate) const fn new() -> Self {
+        Self { ranges: Vec::new(), generation: 0 }
+    }
+
+    /// Takes the current [`OWNED`] into this buffer, with the generation it
+    /// was taken at.
+    pub(crate) fn take(&mut self) {
+        // The generation *before* the ranges: a change that lands while the
+        // ranges are being copied leaves a generation here older than the one
+        // the ranges end up showing, so `settled` says the snapshot is stale
+        // and the flush falls back to `writes`. The other order could claim a
+        // range the list no longer holds.
+        let generation = OWNED_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+        self.ranges.clear();
+        self.ranges.extend_from_slice(&owned);
+        self.generation = generation;
+    }
+
+    /// Whether no `own`/`disown` has changed [`OWNED`] since `take`: only
+    /// then may a range found here be answered from the journal alone.
+    pub(crate) fn settled(&self) -> bool {
+        OWNED_GENERATION.load(std::sync::atomic::Ordering::Acquire) == self.generation
+    }
+
+    fn contains(&self, first: usize, last: usize) -> bool {
+        owned_in(&self.ranges, first, last)
+    }
+}
+
+/// A flush's snapshots: what the submission asked ahead (with its asking) and
+/// the [`OWNED`] list with the generation it was taken at. Taken once, after
+/// the flush has told the heap hooks about the blocks its spans touch, and
+/// then used to answer every span of that flush without another lock.
+///
+/// Why this exists: [`writes`] takes a `JOURNAL` read and an `OWNED` read for
+/// every span and makes a `Vec` for each. The sift half of a flush is already
+/// allocation-free and lock-free (thread-local marks), so the two halves
+/// disagreed: a flush of 17,754 spans paid in the apply what it had already
+/// stopped paying in the sift.
+pub(crate) struct Batch {
+    ahead: Vec<(usize, usize)>,
+    ahead_asked: u64,
+    owned: OwnedSnapshot,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Batch {
+    pub(crate) const fn new() -> Self {
+        Self { ahead: Vec::new(), ahead_asked: 0, owned: OwnedSnapshot::new() }
+    }
+
+    /// Takes all three snapshots for the flush, after telling the heap hooks
+    /// about the blocks the flush's `spans` touch
+    /// ([`crate::heap_hooks::tell_watch`]).
+    ///
+    /// The tell must come first and must cover every span: these are the
+    /// ranges as they stand after it, and a write it missed is in neither the
+    /// journal nor the epochs, so a span answered from them would be answered
+    /// stale. It tells the union of `spans`, not the whole heap, and that is
+    /// sound: a block's mark stays set until someone asks about that block
+    /// ([`crate::heap_hooks`]), so a write outside this flush's spans is told
+    /// by the flush whose spans do cover it.
+    pub(crate) fn take(&mut self, spans: impl Iterator<Item = (usize, usize)>) {
+        let (mut from, mut to) = (usize::MAX, 0usize);
+        for (start, end) in spans {
+            if start < end {
+                from = from.min(start);
+                to = to.max(end);
+            }
+        }
+        if from < to {
+            crate::heap_hooks::tell_watch(from, to);
+        }
+        self.ahead_asked = ahead_snapshot_asked_into(&mut self.ahead);
+        self.owned.take();
+    }
+
+    /// The [`OWNED`] snapshot, for
+    /// [`Shadow::nothing_new_batched`](crate::shadow::Shadow).
+    pub(crate) fn owned(&self) -> &OwnedSnapshot {
+        &self.owned
+    }
+
+    /// The ranges the submission asked ahead when this batch was taken.
+    pub(crate) fn ahead(&self) -> &[(usize, usize)] {
+        &self.ahead
+    }
+
+    /// What [`writes`] would answer for `[start, end)`, from these snapshots:
+    /// see [`writes_batched_into`].
+    pub(crate) fn writes_into(
+        &self,
+        start: usize,
+        end: usize,
+        guarded: bool,
+        out: &mut Vec<(usize, u64)>,
+    ) -> Result<u64, AskFallback> {
+        writes_batched_into(&self.ahead, self.ahead_asked, &self.owned, start, end, guarded, out)
+    }
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -394,6 +538,70 @@ impl PageEpochs {
             }
         }
         true
+    }
+
+    /// [`PageEpochs::collect_range`] into a caller-owned buffer: the same
+    /// pages, in the same order, with the same zero-skipping, but the `Vec` is
+    /// the caller's and is cleared rather than made. A batched flush asks this
+    /// once per span (17,754 spans a flush in the 2026-12-04 shape) and a
+    /// `Vec` each is the allocation that showed up under `Shadow::writing`.
+    fn collect_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        use std::sync::atomic::Ordering::Acquire;
+        out.clear();
+        let end = last.min(Self::MAX_PAGES);
+        if first >= end {
+            return;
+        }
+        if end == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            if w != 0 {
+                out.push((first, w));
+            }
+            return;
+        }
+        let mut page = first;
+        while page < end {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(end);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(end);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 {
+                        out.push((page, w));
+                    }
+                    page += 1;
+                }
+            }
+        }
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
@@ -1589,6 +1797,100 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     })
 }
 
+
+/// Why a batched flush could not answer a span from its snapshots, so the
+/// span has to go through [`writes`] as before. Any of these means the
+/// batched path took no answer for that span and left all the side work to
+/// `writes`, which is the one place that already does it in the right order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AskFallback {
+    /// The range's blocks may have been written through a view of their page
+    /// outside it, which only an asking covers (`arena_cover`,
+    /// `arena_due_any`): the arena uploaded on write, and the views mapped
+    /// over it.
+    Arena,
+    /// The range lies in memory the runtime keeps in its books alone and has
+    /// not made real (`materialize`): `writes` makes it real before asking,
+    /// and a copy that read it first would read nothing.
+    Soft,
+    /// The pages are view memory read-only by our hand, which the kernel
+    /// refuses to answer for: `writes` guards it and takes the faults
+    /// instead, so its answer is the faults' and not the journal's.
+    Refused,
+    /// The journal has no note of this range from an asking ahead, no claim
+    /// of ownership and no published bit, so nothing about it is known
+    /// without asking the kernel.
+    NotKnown,
+}
+
+/// The batched form of [`writes`] a flush uses for one span, after it has
+/// told the heap hooks once ([`Batch::take`]) and taken the `ahead` and
+/// `OWNED` snapshots: the same answer, read from the lock-free
+/// [`WRITTEN_EPOCHS`], with no `JOURNAL` or `OWNED` lock taken and no `Vec`
+/// made per span.
+///
+/// `out` is the caller's and is cleared first; `Ok(now)` is the asking the
+/// returned pages were taken by, exactly what [`writes`] would have answered.
+/// Anything but `Ok` means the caller must call [`writes`] for that span: the
+/// order of the checks below is `writes_with`'s, and the side work each
+/// refuses is why the fallback cannot simply be skipped.
+pub(crate) fn writes_batched_into(
+    ahead: &[(usize, usize)],
+    ahead_asked: u64,
+    owned: &OwnedSnapshot,
+    start: usize,
+    end: usize,
+    guarded: bool,
+    out: &mut Vec<(usize, u64)>,
+) -> Result<u64, AskFallback> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // (`writes_with` makes a lazy view real first, and only for a guarded
+    // asking: a soft view is guarded in the books and never asked of the
+    // kernel, so there is nothing to make real. A range that had to be made
+    // real was not one the journal knows yet, so it is asked properly.)
+    if guarded && soft().is_none() && materialize(start, end.saturating_sub(start)) {
+        return Err(AskFallback::Soft);
+    }
+    // (`writes_with` covers the arena's other views and notes the blocks they
+    // may have written before anything answers: no snapshot holds that note,
+    // and the cover has to run before the note it precedes.)
+    if arena_due_any(first, last) || arena_cover_any(first, last) {
+        return Err(AskFallback::Arena);
+    }
+    // Asked ahead with the submission's other ranges: the journal has it.
+    if ahead_contains(ahead, first, last) {
+        WRITTEN_EPOCHS.collect_into(first, last, out);
+        return Ok(ahead_asked);
+    }
+    // Memory of ours whose owner tells its writes: the journal has them. The
+    // claim is good only while `OWNED` has not changed since the snapshot; a
+    // stale one falls back, and `writes` reads `OWNED` under its lock and
+    // finds the truth.
+    if owned.settled() && owned.contains(first, last) {
+        WRITTEN_EPOCHS.collect_into(first, last, out);
+        return Ok(next_asking());
+    }
+    // Read-only since an asking noted it: the bits first, then the epochs.
+    // (`published_after_tell`, not `published`: the flush told the heap hooks
+    // for all its spans before it took the snapshots. Telling again per span
+    // is what made the asking cost more than the copies it spared.)
+    if guarded && published_after_tell(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        WRITTEN_EPOCHS.collect_into(first, last, out);
+        return Ok(next_asking());
+    }
+    // View memory read-only by our hand, or known view/placeholder memory:
+    // the kernel would refuse the asking, and `writes` guards instead.
+    if guarded && not_write_watched(first, last) {
+        return Err(AskFallback::Refused);
+    }
+    Err(AskFallback::NotKnown)
+}
+
 /// The pages of `[start, end)` the journal has written that lie in the
 /// ranges the submission asked ahead (`ask_once`), with the asking that
 /// last found each, and the asking standing now. No kernel call: `None` if
@@ -1793,6 +2095,50 @@ pub(crate) fn nothing_new_single(
     }
     let known = known || owned(first, last);
     if !known && !ahead_contains(&journal().ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
+
+/// [`nothing_new_with`] for a flush's snapshots, with the same answer and no
+/// `JOURNAL` or `OWNED` lock. `false` wherever the answer would need the
+/// journal's own view of a range the snapshots do not hold, and wherever
+/// [`nothing_new_with`] itself would say `false`, so a `true` here is always
+/// the truth.
+///
+/// Two deliberate differences from [`nothing_new_with`]:
+///
+/// - A claim of ownership comes from the snapshot only while `OWNED` has not
+///   changed since it was taken down ([`OWNED_GENERATION`]). A stale claim
+///   makes this say `false`, which costs a copy, never a stale one.
+/// - [`published_after_tell`] instead of [`published`]: the flush told the
+///   heap hooks once for all its spans before it took the snapshot.
+pub(crate) fn nothing_new_batched(
+    ahead: &[(usize, usize)],
+    owned: &OwnedSnapshot,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // The arena's blocks that are due are noted by the asking (`writes`): no
+    // snapshot holds that note.
+    if arena_due_any(first, last) {
+        return false;
+    }
+    let known = published_after_tell(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let known = known || (owned.settled() && owned.contains(first, last));
+    if !known && !ahead_contains(ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
@@ -2352,6 +2698,25 @@ fn arena_cover(first: usize, last: usize) {
 #[inline]
 fn arena_due_any(first: usize, last: usize) -> bool {
     first < last && crate::arena::range().is_some() && ARENA_DUE.any(first, last)
+}
+
+/// Whether [`arena_cover`] would do anything for the pages `[first, last)`,
+/// asked by the batched apply to know it must not answer from the journal
+/// alone. It is `arena_cover`'s own gate, kept in step with it: the pages
+/// inside the arena whose views outside it are due or changed since they were
+/// last made read-only.
+///
+/// A batched apply that skipped this would answer from epochs the cover had
+/// not made safe: the title's write through a view outside the arena would
+/// land with nothing noting the block, the under-tell
+/// `VICTORY_ARENA_UPLOAD_CHECK=1` found at 0.3-1.3 MB per 5 s on 2026-12-01.
+#[inline]
+fn arena_cover_any(first: usize, last: usize) -> bool {
+    let Some((lo, hi)) = crate::arena::range() else {
+        return false;
+    };
+    let (first, last) = (first.max(lo / BLOCK), last.min(hi / BLOCK));
+    first < last && (ARENA_COVER.any(first, last) || ARENA_DUE.any(first, last))
 }
 
 /// For the arena's check line: blocks of `[at, end)` in [`ARENA_DUE`].
@@ -7597,6 +7962,262 @@ mod tests {
         assert_eq!(missed, None);
         drop_views(section, &[one, two], 2 * BLOCK);
     }
+
+    /// Held for the length of one of the tests below. The journal, the epoch
+    /// table and `OWNED` are process-wide, so exact page counts are only
+    /// meaningful when nothing else is noting pages meanwhile.
+    fn one_batch_test() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A write-watched allocation of `pages` pages, freed on drop.
+    struct Watched(usize);
+
+    impl Watched {
+        fn new(pages: usize) -> Self {
+            // SAFETY: a fresh write-watched allocation, freed by `Drop`.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    pages * PAGE,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            Self(at)
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            // SAFETY: the allocation `new` made, not used after this.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The same pages, in the same order, from the batched reader and from the
+    /// one it stands in for (`collect_range`). Every batched apply and every
+    /// batched sift answers from `collect_into`, so a difference here is a
+    /// difference in what gets copied.
+    ///
+    /// The pages are noted through an owned range (`owner_wrote`), not the
+    /// kernel: that is the path whose epoch table this reads, and it does not
+    /// depend on how Windows happened to report the allocation.
+    #[test]
+    fn collect_into_answers_what_collect_range_does() {
+        let _serial = one_batch_test();
+        let _one = crate::watch::one_view_test();
+        let w = Watched::new(4);
+        let (at, end) = (w.0, w.0 + 4 * PAGE);
+        assert!(own(at, 4 * PAGE), "the test's own memory is taken");
+        // Two pages, one of them only in part.
+        owner_wrote(at + PAGE, 8);
+        owner_wrote(at + 3 * PAGE + 100, 16);
+        let (first, last) = (at / PAGE, end / PAGE);
+        let expected = WRITTEN_EPOCHS.collect_range(first, last);
+        // (Not an exact page set: the allocator may hand back an address a
+        // test noted earlier, and the journal keeps those notes. What matters
+        // is that the two readers agree, page for page and epoch for epoch.)
+        assert!(
+            expected.iter().map(|&(p, _)| p).any(|p| p == first + 1),
+            "the first write was not noted: {expected:?}"
+        );
+        let mut out = vec![(0usize, 0u64)]; // (cleared, not appended to)
+        WRITTEN_EPOCHS.collect_into(first, last, &mut out);
+        assert_eq!(out, expected, "the batched reader disagreed with the one it stands in for");
+        // One page is the shape most spans have and has its own branch.
+        for page in first..last {
+            let expected = WRITTEN_EPOCHS.collect_range(page, page + 1);
+            WRITTEN_EPOCHS.collect_into(page, page + 1, &mut out);
+            assert_eq!(out, expected, "one page at {page}");
+        }
+        // Outside the tracked range and empty ranges: nothing, and the
+        // caller's buffer is cleared whatever it held.
+        out.push((1usize, 1u64));
+        WRITTEN_EPOCHS.collect_into(PageEpochs::MAX_PAGES, PageEpochs::MAX_PAGES + 4, &mut out);
+        assert!(out.is_empty());
+        WRITTEN_EPOCHS.collect_into(last, first, &mut out);
+        assert!(out.is_empty(), "an empty range");
+        disown(at);
+    }
+
+    /// A batched answer is never older than the journal's: it may name a page
+    /// a later write made newer (the safe direction, costing a copy), but it
+    /// may never leave out a page the journal names for the same range, which
+    /// would leave a copy stale.
+    ///
+    /// Why it can be *newer* than its snapshot at all: both readers answer an
+    /// owned range from the live epoch table, `writes` through
+    /// `collect_range` and the batched path through `collect_into`. A write
+    /// landing between the snapshot and the answer is therefore seen by both.
+    /// The snapshot fixes which ranges may be answered, not the epochs.
+    #[test]
+    fn a_batched_answer_never_misses_a_page_the_journal_names() {
+        let _serial = one_batch_test();
+        let _one = crate::watch::one_view_test();
+        let w = Watched::new(4);
+        let (at, end) = (w.0, w.0 + 4 * PAGE);
+        assert!(own(at, 4 * PAGE), "the test's own memory is taken");
+        owner_wrote(at + PAGE, 8);
+        // Nothing taken yet: the snapshots know nothing, and the flush must
+        // fall back rather than claim "nothing written".
+        let empty = Batch::new();
+        let mut out = Vec::new();
+        assert!(
+            empty.writes_into(at, end, true, &mut out).is_err(),
+            "an untaken snapshot answered a span"
+        );
+        let mut batch = Batch::new();
+        batch.take(std::iter::once((at, end)));
+        for round in 0..3 {
+            owner_wrote(at + (1 + round) * PAGE, 8);
+            let mut got = Vec::new();
+            let now = batch
+                .writes_into(at, end, true, &mut got)
+                .expect("owned and current: the snapshot claims it");
+            let (asked, want) = writes(at, end, true).expect("owned");
+            assert!(now <= asked + 1, "round {round}: the batched asking ran ahead of the journal's");
+            // Every page the journal names is named here too.
+            for &(page, _) in &want {
+                assert!(
+                    got.iter().any(|&(p, _)| p == page),
+                    "round {round}: the batched answer left out page {page}: {got:?} vs {want:?}"
+                );
+            }
+            // And the write just made is among the pages named.
+            let written = at / PAGE + 1 + round;
+            assert!(
+                got.iter().any(|&(p, _)| p == written),
+                "round {round}: the write at {written} was not seen: {got:?}"
+            );
+        }
+        // Fresh snapshots agree with the journal when nothing writes between.
+        let mut fresh = Batch::new();
+        fresh.take(std::iter::once((at, end)));
+        let mut got = Vec::new();
+        fresh.writes_into(at, end, true, &mut got).expect("held");
+        let (_, now_pages) = writes(at, end, true).expect("owned");
+        assert_eq!(got, now_pages, "a fresh snapshot disagreed with the journal");
+        disown(at);
+    }
+
+    /// A snapshot whose claim of ownership is out of date is not trusted: a
+    /// range given back after the snapshot was taken has to reach `writes`,
+    /// which asks the kernel. Answering from the journal alone would miss a
+    /// write made through another view of those pages since.
+    #[test]
+    fn a_stale_ownership_claim_goes_to_the_asking() {
+        let _serial = one_batch_test();
+        let _one = crate::watch::one_view_test();
+        let w = Watched::new(2);
+        let (at, end) = (w.0, w.0 + 2 * PAGE);
+        assert!(own(at, 2 * PAGE), "the test's own memory is taken");
+        let mut batch = Batch::new();
+        batch.take(std::iter::once((at, end)));
+        let mut out = Vec::new();
+        // Owned and current: answered from the journal, naming an asking.
+        assert!(batch.writes_into(at, end, true, &mut out).is_ok(), "owned and current");
+        assert!(batch.owned().settled());
+        // Given back: the snapshot's claim is now wrong and must not be used.
+        disown(at);
+        assert!(!batch.owned().settled(), "the generation did not move on `disown`");
+        let mut out = Vec::new();
+        assert!(
+            batch.writes_into(at, end, true, &mut out).is_err(),
+            "a stale claim of ownership was answered from the journal"
+        );
+        // A fresh snapshot is current again, with the range gone.
+        let mut fresh = Batch::new();
+        fresh.take(std::iter::once((at, end)));
+        assert!(fresh.owned().settled());
+        // And the generation moves on `own` too, so a later claim is not
+        // trusted against an older snapshot.
+        assert!(own(at, 2 * PAGE));
+        assert!(!fresh.owned().settled(), "the generation did not move on `own`");
+        disown(at);
+    }
+
+    /// A flush that tells only part of the heap reports no write outside the
+    /// part it told, and does not lose one either: the flush whose spans cover
+    /// it does. This is what the scoped tell rests on, and what a wrong
+    /// scoping would break silently.
+    #[test]
+    fn a_write_outside_the_told_range_is_told_by_the_flush_that_covers_it() {
+        let _serial = one_batch_test();
+        let _one = crate::watch::one_view_test();
+        let w = Watched::new(4);
+        let (first, second) = (w.0, w.0 + 2 * PAGE);
+        let end = w.0 + 4 * PAGE;
+        assert!(own(w.0, 4 * PAGE));
+        ask_once(&[(first, second), (second, end)]);
+        // A write in the second half, and the flush that answers only the
+        // first. Its tell does not cover the second half, so its answer must
+        // not name a page there that the untold answer did not already hold.
+        let mut before = Batch::new();
+        before.take(std::iter::once((first, second)));
+        let mut was = Vec::new();
+        let _ = before.writes_into(first, second, true, &mut was);
+        owner_wrote(second, 8);
+        let mut batch = Batch::new();
+        batch.take(std::iter::once((first, second)));
+        let mut out = Vec::new();
+        let _ = batch.writes_into(first, second, true, &mut out);
+        assert!(
+            out.iter().all(|&(page, _)| page != second / PAGE),
+            "the first half's answer reported a page from the second: {out:?}"
+        );
+        // Not lost by that tell: the flush whose spans cover it hears it, and
+        // the journal agrees.
+        let mut covers = Batch::new();
+        covers.take(std::iter::once((second, end)));
+        let mut got = Vec::new();
+        covers.writes_into(second, end, true, &mut got).expect("held");
+        let (_, want) = writes(second, end, true).expect("owned");
+        assert_eq!(got, want, "the covering flush disagreed with the journal");
+        assert!(
+            got.iter().any(|&(page, _)| page == second / PAGE),
+            "the write in the second half was lost: {got:?}"
+        );
+        ask_once_end();
+        disown(w.0);
+    }
+
+    /// Where the flush's snapshots cannot answer, the batched path says so and
+    /// `writes` answers: the two never disagree about what was written, which
+    /// is the property that makes the fallback safe to take per span.
+    #[test]
+    fn the_batched_answers_never_differ_from_the_journals() {
+        let _serial = one_batch_test();
+        let _one = crate::watch::one_view_test();
+        let w = Watched::new(4);
+        let (at, end) = (w.0, w.0 + 4 * PAGE);
+        assert!(own(at, 4 * PAGE));
+        ask_once(&[(at, end)]);
+        let mut batch = Batch::new();
+        batch.take(std::iter::once((at, end)));
+        for round in 0..4 {
+            // Each round writes somewhere else in the range.
+            owner_wrote(at + round * PAGE, 8);
+            // Fresh snapshots each round, as a flush takes them.
+            let mut batch = Batch::new();
+            batch.take(std::iter::once((at, end)));
+            for (from, to) in [(at, at + PAGE), (at, end), (at + PAGE, at + 3 * PAGE), (at + 7, at + 9)] {
+                let mut got = Vec::new();
+                let answered = batch.writes_into(from, to, true, &mut got).is_ok();
+                let (_, want) = writes(from, to, true).expect("owned");
+                if answered {
+                    assert_eq!(got, want, "round {round}, {from:#x}..{to:#x}: the batched answer differed");
+                }
+            }
+        }
+        // (The last `batch` is the one the loop took; keep the binding used.)
+        let _ = batch.writes_into(at, end, true, &mut Vec::new());
+        ask_once_end();
+        disown(at);
+    }
+
 }
 
 #[cfg(test)]

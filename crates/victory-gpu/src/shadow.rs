@@ -7322,6 +7322,24 @@ impl Shadow {
     }
 
     fn update_ranges(&self, address: usize, len: usize) -> usize {
+        self.update_ranges_snap(address, len, None)
+    }
+
+    /// [`Shadow::update`] with a flush's snapshots already taken (one
+    /// `tell_watch`, one `ahead`, one `OwnedSnapshot` for the whole flush):
+    /// the same copies, from the lock-free epochs rather than a `JOURNAL` and
+    /// `OWNED` lock round-trip per gap and no `Vec` made per span.
+    ///
+    /// A span the snapshots cannot answer ([`crate::watch::AskFallback`]) goes
+    /// through [`crate::watch::writes`] exactly as before, side work and all.
+    pub(crate) fn update_batched(&self, batch: &crate::watch::Batch, address: usize, len: usize) -> usize {
+        let n = self.update_ranges_snap(address, len, Some(batch));
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        n
+    }
+
+    fn update_ranges_snap(&self, address: usize, len: usize, batch: Option<&crate::watch::Batch>) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -7359,12 +7377,12 @@ impl Shadow {
                 }
                 return match gaps.as_slice() {
                     [] => 0,
-                    &[(a, b)] => self.update_free(a, b),
-                    _ => self.update_free_gaps(&gaps),
+                    &[(a, b)] => self.update_free(a, b, batch),
+                    _ => self.update_free_gaps(&gaps, batch),
                 };
             }
         }
-        self.update_free(from, to)
+        self.update_free(from, to, batch)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -7475,6 +7493,55 @@ impl Shadow {
         same
     }
 
+    /// [`Shadow::nothing_new_with`] over a flush's snapshots
+    /// ([`crate::watch::Batch`]): the same answer, with no `JOURNAL` or
+    /// `OWNED` lock, for a flush that has already told the heap hooks once.
+    pub(crate) fn nothing_new_batched(&self, batch: &crate::watch::Batch, address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        // Around ranges shaders are writing the refresh asks gap by gap, and
+        // `update_batched` does that with the same snapshots; the sift must
+        // not claim those spans are clean.
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return false;
+        }
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        let same = crate::watch::nothing_new_batched(
+            batch.ahead(),
+            batch.owned(),
+            from,
+            to,
+            start / PAGE,
+            &self.copied,
+            slots.max(memo),
+        );
+        // Diagnostics only: the count looks again with the slots alone.
+        #[cfg(feature = "diagnostics")]
+        if same {
+            self.memo_answered(from, to, slots, memo, |slots| {
+                crate::watch::nothing_new_batched(batch.ahead(), batch.owned(), from, to, start / PAGE, &self.copied, slots)
+            });
+        }
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        same
+    }
+
     /// Lock-free SeqLock read of `ranged` (and the memo) for
     /// [`Shadow::nothing_new_with`].
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
@@ -7530,15 +7597,41 @@ impl Shadow {
     /// for `[gaps[0].0, gaps.last().1)` and slices the returned page list per
     /// gap, avoiding dozens of redundant `GUARDS`/`ASKING`/`JOURNAL` lock
     /// round-trips on large heaps with many pending shader writes.
-    fn update_free_gaps(&self, gaps: &[(usize, usize)]) -> usize {
+    fn update_free_gaps(&self, gaps: &[(usize, usize)], batch: Option<&crate::watch::Batch>) -> usize {
+        thread_local! {
+            /// Room for this thread's answer for the gaps' whole span, kept
+            /// between spans (`update_free` keeps its own beside it).
+            static GAP_WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b, batch)).sum();
         }
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
+        // One asking for the gaps' whole span, not one per gap: a large heap
+        // can have 20+ pending shader-write ranges. From the flush's
+        // snapshots when they answer it, else the old way, which does the
+        // side work.
+        let copied = batch.and_then(|batch| {
+            GAP_WRITTEN.with_borrow_mut(|written| {
+                let now = batch.writes_into(span_from, span_to, true, written).ok()?;
+                Some(self.copy_gaps(gaps, now, written))
+            })
+        });
+        if let Some(copied) = copied {
+            return copied;
+        }
         let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
-            return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
+            return gaps.iter().map(|&(a, b)| self.update_free(a, b, batch)).sum();
         };
+        self.copy_gaps(gaps, now, &written)
+    }
+
+    /// [`Shadow::update_free_gaps`] with the gaps' answer in hand: the free
+    /// gaps copied and the copy noted, as one asking for their whole span.
+    fn copy_gaps(&self, gaps: &[(usize, usize)], now: u64, written: &[(usize, u64)]) -> usize {
+        let span_from = gaps[0].0;
+        let span_to = gaps[gaps.len() - 1].1;
         let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
         self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
         let mut total_copied = 0;
@@ -7559,27 +7652,53 @@ impl Shadow {
         total_copied
     }
 
+    /// The rest of [`Shadow::update_free`] past a successful asking: the copy
+    /// of the pages the answer named. Split out so the batched and the
+    /// unbatched paths share one copy of it instead of drifting apart.
+    fn free_copied(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], prev: u8) -> usize {
+        // (A range whose blocks rest after a write has no guard now.)
+        let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
+        if next != prev {
+            self.watched.store(next, Ordering::Relaxed);
+        }
+        #[cfg(windows)]
+        crate::copycount::copy_reason(if next == GUARDED { "guard blocks" } else { "write-watch pages" });
+        let copied = self.copy_stale(from, to, now, written);
+        self.refresh_check(from, to);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+        }
+        copied
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(&self, from: usize, to: usize, batch: Option<&crate::watch::Batch>) -> usize {
+        thread_local! {
+            /// Room for this thread's answer for one span, kept between spans
+            /// (a flush makes one of these per span otherwise).
+            static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
-                // (A range whose blocks rest after a write has no guard now.)
-                let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
-                if next != prev {
-                    self.watched.store(next, Ordering::Relaxed);
-                }
-                #[cfg(windows)]
-                crate::copycount::copy_reason(if next == GUARDED { "guard blocks" } else { "write-watch pages" });
-                let copied = self.copy_stale(from, to, now, &written);
-                self.refresh_check(from, to);
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
+            let copied = match batch {
+                Some(batch) => WRITTEN.with_borrow_mut(|written| {
+                    // Anything the snapshots cannot answer is asked the old
+                    // way, side work and all, rather than guessed at.
+                    batch.writes_into(from, to, true, written).ok().map(|now| self.free_copied(from, to, now, written, prev))
+                })
+                // A span the snapshots cannot answer is asked the old way for
+                // real. It must not be treated as "not write watched": that
+                // would copy it whole once, mark the copy `NOT_WATCHED` for
+                // good, and from then on call every refresh of it stale -- a
+                // permanent downgrade the one asking would never have made.
+                .or_else(|| crate::watch::writes(from, to, true).map(|(now, written)| self.free_copied(from, to, now, &written, prev))),
+                None => crate::watch::writes(from, to, true).map(|(now, written)| self.free_copied(from, to, now, &written, prev)),
+            };
+            if let Some(copied) = copied {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);

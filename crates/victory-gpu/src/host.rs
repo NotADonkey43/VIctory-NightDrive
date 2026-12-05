@@ -14131,6 +14131,12 @@ struct Batch {
     ahead: ByCopy<(usize, usize)>,
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
+    /// The flush's snapshots — `ahead` with its asking, and `OWNED` with the
+    /// generation it was taken at — taken once after the flush's single
+    /// `tell_watch` and reused for every span of it ([`refresh_batch`]).
+    /// Taken once for the whole flush rather than per span so a `JOURNAL` or
+    /// `OWNED` lock round-trip is paid once, not 17,754 times.
+    watch_batch: crate::watch::Batch,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -14563,6 +14569,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.watch_batch = crate::watch::Batch::new();
         self.front_at.clear();
         self.front_spans.clear();
         self.front_dirty.clear();
@@ -14688,6 +14695,27 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        let us = started.elapsed().as_micros() as u64;
+        #[cfg(windows)]
+        if copied != 0 && crate::cardpool::in_front(from as u64, (to - from) as u64) {
+            crate::cardpool::front_refreshed(shadow, from, to, copied as u64);
+        }
+        #[cfg(windows)]
+        crate::arena::mirror::refreshed(from, copied as u64, us);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::range(from, to - from, us, 0);
+        PREPARING[0].fetch_add(us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        crate::cores::log::note(crate::cores::log::COPIES, us);
+    }
+
+    /// Brings `[from, to)` of a copy up to date, timed, from the flush's
+    /// snapshots ([`refresh_batch`]): the same copy as [`Batch::update`],
+    /// without the per-span `JOURNAL`/`OWNED` locks.
+    fn update_batched(shadow: &crate::shadow::Shadow, batch: &crate::watch::Batch, from: usize, to: usize) {
+        let started = std::time::Instant::now();
+        let _one = crate::timeline::span("a copy's refresh");
+        let copied = shadow.update_batched(batch, from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(windows)]
         if copied != 0 && crate::cardpool::in_front(from as u64, (to - from) as u64) {
@@ -15114,6 +15142,18 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        // The flush's snapshots, taken once for its apply: one `tell_watch`,
+        // one `ahead` read with its asking, one `OWNED` read with its
+        // generation, reused for every span below
+        // ([`refresh_batch`]). `snapped_batch` says they stand for the
+        // ranges as they are now; `ask_ahead` below invalidates them by
+        // adding ranges, and they are taken again if it runs.
+        let batched = refresh_batch() && light;
+        let mut snapped_batch = false;
+        if batched && !ahead {
+            self.watch_batch.take(self.refreshes.iter().map(|r| (r.1, r.2)));
+            snapped_batch = true;
+        }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -15125,19 +15165,36 @@ impl Batch {
                 // Zero-alloc scoped pass: grain 1 when no-ops were already
                 // filtered out, grain 64 when checking thousands of no-ops in
                 // parallel using the lock-free `ahead` snapshot.
+                if batched && !snapped_batch {
+                    self.watch_batch.take(self.refreshes.iter().map(|r| (r.1, r.2)));
+                }
                 if check_noop && !snapped {
                     crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
                 }
                 let ahead_snap = &self.ahead_snap;
+                let watch_batch = &self.watch_batch;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                        // The no-op test and the copy read one set of
+                        // snapshots: a span that could change between the two
+                        // would be skipped or copied twice.
+                        if check_noop
+                            && if batched {
+                                shadow.nothing_new_batched(watch_batch, *from, *to - *from)
+                            } else {
+                                shadow.nothing_new_with(ahead_snap, *from, *to - *from)
+                            }
+                        {
                             noops += 1;
                             continue;
                         }
-                        Self::update(shadow, *from, *to);
+                        if batched {
+                            Self::update_batched(shadow, watch_batch, *from, *to);
+                        } else {
+                            Self::update(shadow, *from, *to);
+                        }
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
@@ -15155,25 +15212,45 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else if check_noop {
+            if batched && !snapped_batch {
+                self.watch_batch.take(self.refreshes.iter().map(|r| (r.1, r.2)));
+            }
             if !snapped {
                 crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             }
             let ahead_snap = &self.ahead_snap;
+            let watch_batch = &self.watch_batch;
             let mut noops = 0u64;
             for (shadow, from, to) in &self.refreshes {
-                if shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                let same = if batched {
+                    shadow.nothing_new_batched(watch_batch, *from, *to - *from)
+                } else {
+                    shadow.nothing_new_with(ahead_snap, *from, *to - *from)
+                };
+                if same {
                     noops += 1;
                     continue;
                 }
-                Self::update(shadow, *from, *to);
+                if batched {
+                    Self::update_batched(shadow, watch_batch, *from, *to);
+                } else {
+                    Self::update(shadow, *from, *to);
+                }
             }
             if noops > 0 {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
             }
             self.refreshes.clear();
         } else {
+            if batched && !snapped_batch {
+                self.watch_batch.take(self.refreshes.iter().map(|r| (r.1, r.2)));
+            }
             for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+                if batched {
+                    Self::update_batched(&shadow, &self.watch_batch, from, to);
+                } else {
+                    Self::update(&shadow, from, to);
+                }
             }
         }
         if many {
@@ -15192,6 +15269,22 @@ impl Batch {
 /// the old behaviour where asking ahead takes all of them).
 fn flush_sift() -> bool {
     crate::toggled!("VICTORY_FLUSH_SIFT")
+}
+
+/// Whether a flush's refreshes are applied from one set of snapshots, taken
+/// after the flush told the heap hooks once, instead of one `JOURNAL` and
+/// `OWNED` lock round-trip and one `Vec` per span (`VICTORY_REFRESH_BATCH=0`
+/// for the way it was: the same build, cache and save, differing in nothing
+/// else).
+///
+/// The sift half of a flush is already allocation-free and lock-free
+/// (`nothing_new_with` reads thread-local marks); the apply half was not, so
+/// a flush of 17,754 spans took and freed a `Vec` and took two `RwLock` reads
+/// apiece there. This is the apply half catching up, not a new contract: the
+/// answers are the ones `writes` gives, and a span the snapshots cannot
+/// answer ([`crate::watch::AskFallback`]) is asked the old way.
+fn refresh_batch() -> bool {
+    crate::toggled!("VICTORY_REFRESH_BATCH")
 }
 
 /// Copies title memory at submission. The ranges were checked against their
