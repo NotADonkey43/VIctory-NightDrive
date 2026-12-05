@@ -9403,6 +9403,28 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     });
 }
 
+pub(crate) fn overlaps_any(start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    {
+        let map = buffers_read();
+        let earliest = start.saturating_sub(map.max_size());
+        if map.map.range((earliest, 0)..(end, 0)).any(|(_, entry)| entry.end > start) {
+            return true;
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(w_start, w_len), _) in map.range(..(end, 0)).rev() {
+            if w_start + w_len > start {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }

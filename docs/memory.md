@@ -22,6 +22,28 @@ neither the texture budget nor the overflow recovery. Unset or `0` keeps
 the original capacity. In an A/B, compare dropped remap ranges, refresh
 time and pop-in on the same route, not just process memory.
 
+### Hydra Stage 18 experiments
+
+These are independent options under **Settings → Hydra experiments**, for the
+**Victory custom** profile. All are off unless enabled. This local branch starts
+from Night Drive `9640040e` (SandBar `9d08a24f`); the upstream reference is Hydra
+`60d36c7`. The experiments do not change shader translation or pipeline keys.
+
+- `VICTORY_REFRESH_BATCH=1` takes one set of ownership and watch snapshots per
+  group of refreshes, with the original path as fallback. Compare refresh time
+  and frame time, keeping the other two options off.
+- `VICTORY_REMAP_LONG_HISTORY=1` enables the larger history described above.
+- `VICTORY_VRAM_DISCARD_TEXTURES=1` ports Hydra's `DiscardVirtualMemory` path
+  for settled, full-detail, block-compressed placed textures. It operates on
+  whole pages in eligible pagefile-backed XMem sections and keeps the VRAM
+  copy out of the regular eviction paths while the source remains mapped.
+  It is not archive streaming, and does not guarantee recovery of discarded
+  bytes. **Turn sparse NVMe backing off on both sides** of this experiment:
+  file-backed sections are skipped. Compare RAM, VRAM and missing textures
+  after scene changes. At INFO logging, `texture discard requests accepted by
+  Windows` means the experiment reached the discard call; the byte count is
+  accepted ranges, not measured physical RAM saved.
+
 ## The problem
 
 The console has **one memory** that its CPU and GPU share. The title writes a

@@ -53,6 +53,9 @@ internal sealed class SettingsPage {
   Toggle("Memory & streaming","VICTORY_TEXTURE_NO_WAIT","Show available texture detail","Reduce stalls by showing the levels that have arrived. Textures can look blurry while loading.");
   Toggle("Memory & streaming","VICTORY_POOL_SMALL","Pack small textures","Let small textures share video memory more efficiently. Keep the SandBar default unless testing a rendering issue.");
   Choice("Memory & streaming","VICTORY_PAINTED_EVERY","Dynamic texture refresh","Checks for updates to signs and screens. More frequent checks use more CPU time."," :Normal checking|4:Every four frames|1:Every frame");
+  Toggle("Hydra experiments","VICTORY_REFRESH_BATCH","Batch memory refresh checks","Checks groups of GPU buffer updates together to reduce CPU work. Off by default. Test on its own with Victory custom.");
+  Toggle("Hydra experiments","VICTORY_REMAP_LONG_HISTORY","Keep more texture mapping history","Uses a little more memory to avoid rescans during heavy streaming. Off by default. Test on its own with Victory custom.");
+  Toggle("Hydra experiments","VICTORY_VRAM_DISCARD_TEXTURES","Discard texture pages after upload","Experimental. Lets Windows discard eligible source pages and keeps the VRAM copy. May cause missing textures or higher VRAM use. Off by default. For a discard test, turn sparse NVMe backing off on both runs; file-backed pages are not eligible.");
   Choice("Controls","VICTORY_CONTROLS","Input source","Choose automatic detection, keyboard and mouse, or a controller. DualSense native supports USB and Bluetooth."," :Automatic|keyboard:Keyboard and mouse|gamepad:Controller|dualsense:DualSense (native)");
   Toggle("Controls","VICTORY_MNK","Mouse and keyboard","Enable native mouse and keyboard support. Use F1 → Controls → Key bindings in game to edit bindings.");
   Toggle("Controls","VICTORY_MOUSE_CAPTURE","Capture mouse","Keep the pointer in the game while playing.");

@@ -15273,8 +15273,8 @@ fn flush_sift() -> bool {
 
 /// Whether a flush's refreshes are applied from one set of snapshots, taken
 /// after the flush told the heap hooks once, instead of one `JOURNAL` and
-/// `OWNED` lock round-trip and one `Vec` per span (`VICTORY_REFRESH_BATCH=0`
-/// for the way it was: the same build, cache and save, differing in nothing
+/// `OWNED` lock round-trip and one `Vec` per span (`VICTORY_REFRESH_BATCH=1` opts in; unset
+/// keeps the old path: the same build, cache and save, differing in nothing
 /// else).
 ///
 /// The sift half of a flush is already allocation-free and lock-free
@@ -15284,7 +15284,7 @@ fn flush_sift() -> bool {
 /// answers are the ones `writes` gives, and a span the snapshots cannot
 /// answer ([`crate::watch::AskFallback`]) is asked the old way.
 fn refresh_batch() -> bool {
-    crate::toggled!("VICTORY_REFRESH_BATCH")
+    crate::asked_for!("VICTORY_REFRESH_BATCH")
 }
 
 /// Copies title memory at submission. The ranges were checked against their

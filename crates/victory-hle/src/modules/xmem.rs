@@ -4557,7 +4557,175 @@ pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u3
     got
 }
 
+/// Dynamically resolved `kernel32!DiscardVirtualMemory` (Windows 8.1+); returns `None` if absent.
+fn discard_virtual_memory_fn() -> Option<unsafe extern "system" fn(*mut c_void, usize) -> u32> {
+    static FN: OnceLock<Option<unsafe extern "system" fn(*mut c_void, usize) -> u32>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: standard kernel32 lookup for DiscardVirtualMemory.
+        unsafe {
+            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if k32.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(k32, c"DiscardVirtualMemory".as_ptr().cast())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "system" fn(*mut c_void, usize) -> u32,
+            >(sym))
+        }
+    })
+}
+
+/// Level 2A: reclaims physical DDR4 RAM frames (`DiscardVirtualMemory`) backing strictly
+/// interior 64 KiB XMem pages of a settled VRAM-resident BC1–BC7 texture.
+/// Handles both unaliased views (`aliases.len() == 1`) and standard GTA 6 streamed pool+view
+/// pairs (`aliases.len() == 2`, e.g., `XMemMapPhysicalPages` pool view + `CopyPageMappings`
+/// texture view): verifies ZERO `Shadow` buffer overlap and `PAGE_READWRITE` protection on
+/// EVERY mapped view, discards all real host views under `PHYSICAL.try_lock()`, and discards
+/// the `Section::window()` view outside locks so Windows releases 100% of the physical RAM.
+fn discard_vram_resident_pages(start: usize, end: usize, overlaps_shadow: fn(u64, u64) -> bool) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let Some(discard) = discard_virtual_memory_fn() else {
+        return 0;
+    };
+    let Some(lo) = start.checked_next_multiple_of(PAGE) else {
+        return 0;
+    };
+    let hi = end & !(PAGE - 1);
+    if lo >= hi {
+        return 0;
+    }
+    let mut win_runs: Vec<(Arc<Section>, usize, usize, bool)> = Vec::new();
+    let mut freed = 0u64;
+    {
+        // Never block the submitting thread behind an active `XMemMapPhysicalPages`.
+        let Ok(phys) = PHYSICAL.try_lock() else {
+            victory_gpu::note_discard_xmem_sub(0, 1);
+            return 0;
+        };
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for at in (lo..hi).step_by(PAGE) {
+            let slice = if let Some(s) = phys.slice_at(at) {
+                s
+            } else if let Some((base, (_size, s))) = lazy
+                .range(..=at)
+                .next_back()
+                .filter(|(base, (size, _))| at < *base + *size)
+            {
+                Slice {
+                    index: s.index + (at - *base) / PAGE,
+                    section: s.section.clone(),
+                }
+            } else {
+                victory_gpu::note_discard_xmem_sub(1, 1);
+                continue;
+            };
+            if slice.section.backing.is_some() {
+                continue;
+            }
+            let aliases = shown.at(&slice);
+            // Unaliased (1 view) or streamed pool+texture pairs/quads (<= 4 views);
+            // skip widely aliased blank/shared pages.
+            if aliases.is_empty() || aliases.len() > 4 || !aliases.iter().any(|&(a, _)| a == at) {
+                victory_gpu::note_discard_xmem_sub(2, 1);
+                victory_gpu::note_discard_xmem_sub(7, aliases.len() as u64);
+                continue;
+            }
+            // Reject if ANY alias overlaps a live Shadow buffer/window.
+            if aliases
+                .iter()
+                .any(|&(a, _)| overlaps_shadow(a as u64, (a + PAGE) as u64))
+            {
+                victory_gpu::note_discard_xmem_sub(3, 1);
+                continue;
+            }
+            // Collect committed PAGE_READWRITE real host views among `aliases`.
+            // Note: on Windows `SEC_RESERVE` sections, title pool views that were only
+            // written via `Section::window()` remain `MEM_RESERVE` (zero physical PTEs) —
+            // they hold no RAM frames and need no DiscardVirtualMemory call!
+            let mut real_addrs: [usize; 4] = [0; 4];
+            let mut real_count = 0usize;
+            let mut safe = true;
+            for &(alias_at, _) in &aliases {
+                if phys.slice_at(alias_at).is_some() {
+                    // SAFETY: querying our own process address space while `PHYSICAL` prevents unmap.
+                    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    let ok = unsafe {
+                        VirtualQuery(alias_at as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+                    };
+                    if ok == 0 {
+                        victory_gpu::note_discard_xmem_sub(4, 1);
+                        safe = false;
+                        break;
+                    }
+                    if mbi.State == MEM_RESERVE {
+                        continue;
+                    }
+                    if mbi.State != MEM_COMMIT
+                        || mbi.Protect != PAGE_READWRITE
+                        || mbi.RegionSize < PAGE
+                    {
+                        victory_gpu::note_discard_xmem_sub(4, 1);
+                        victory_gpu::note_discard_xmem_sub(7, (mbi.Protect as u64) | ((mbi.State as u64) << 32));
+                        safe = false;
+                        break;
+                    }
+                    real_addrs[real_count] = alias_at;
+                    real_count += 1;
+                }
+            }
+            if !safe {
+                continue;
+            }
+            let mut discarded_all_real = true;
+            let mut had_real = false;
+            for &alias_at in &real_addrs[..real_count] {
+                // SAFETY: committed PAGE_READWRITE title view held under `PHYSICAL`.
+                if unsafe { discard(alias_at as *mut c_void, PAGE) } != 0 {
+                    victory_gpu::note_discard_xmem_sub(5, 1);
+                    discarded_all_real = false;
+                    break;
+                }
+                had_real = true;
+            }
+            if !discarded_all_real {
+                // Even a partial success invalidates the source for reload.
+                freed += if had_real { PAGE as u64 } else { 0 };
+                continue;
+            }
+            victory_gpu::note_discard_xmem_sub(6, 1);
+            match win_runs.last_mut() {
+                Some((sec, first, count, prev_real))
+                    if Arc::ptr_eq(sec, &slice.section)
+                        && *first + *count == slice.index
+                        && *prev_real == had_real =>
+                {
+                    *count += 1;
+                }
+                _ => win_runs.push((slice.section, slice.index, 1, had_real)),
+            }
+        }
+    }
+    for (section, first, count, had_real) in win_runs {
+        let bytes = count * PAGE;
+        if let Some(&win_base) = section.window.get()
+            && win_base != 0
+        {
+            // SAFETY: `section` Arc keeps the whole-section `window` view alive; slice is in bounds.
+            if unsafe { discard((win_base + first * PAGE) as *mut c_void, bytes) } == 0 || had_real {
+                freed += bytes as u64;
+            }
+        } else if had_real {
+            freed += bytes as u64;
+        }
+    }
+    freed
+}
+
 pub(crate) fn module() -> HleModule {
+    victory_gpu::use_discard_physical_pages(discard_vram_resident_pages);
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");

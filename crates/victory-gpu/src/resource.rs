@@ -1522,6 +1522,8 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    // Keep the host copy while its original pages are still mapped.
+    ram_discarded: std::sync::atomic::AtomicBool,
     /// For want of the card's room its host copy is made from this level on
     /// ([`make_small`]; 0: none): the texture shows its small levels, not a
     /// stand-in or another texture, until [`grow_small`] lets it have the
@@ -3117,6 +3119,41 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
+/// Returns true if a placed texture description uses a DXGI BC1–BC7 block-compressed format
+/// (streamed GPU-only textures that CPU code never paints or reads back).
+#[cfg(windows)]
+pub(crate) fn is_block_compressed(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    // SAFETY: ResourceDesc occupies the 14 descriptor words, read unaligned.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    matches!(d.format, 70..=84 | 94..=99)
+}
+
+/// Pin the exact current full-size host copy while Windows is asked to discard
+/// its source. Holding the placed table also keeps the resource itself alive.
+#[cfg(windows)]
+pub(crate) fn discard_settled_texture(address: u64, len: u64, desc: &[u32; 14]) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let Ok(map) = PLACED_TEXTURES.try_lock() else { return false };
+    let Some(&at) = map.get(&(address, key)).or_else(|| map.get(&(address, *desc))) else { return false };
+    // SAFETY: the resource removes itself from PLACED_TEXTURES before being freed.
+    let r = unsafe { &*(at as *const Resource) };
+    let Ok(made) = r.host.made.try_lock() else { return false };
+    if r.host.ram_discarded.load(Acquire) || crate::texture::host_wrote(at)
+        || !made.as_ref().is_some_and(|(copy, _)| copy.base == 0)
+    {
+        return false;
+    }
+    if crate::discard_physical_pages(address as usize, address.saturating_add(len) as usize) == 0 {
+        return false;
+    }
+    r.host.ram_discarded.store(true, Release);
+    true
+}
+
 /// For the card accounting line: whether title texture `this` has a host
 /// copy now (2), had one that was let go and not made again (1), or never
 /// had one (0); the bytes (its host copy's on the card, or without one
@@ -3666,6 +3703,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        if !unmapped_only && r.host.ram_discarded.load(Relaxed) { continue; }
         if unmapped_only {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
@@ -3693,7 +3731,7 @@ pub(crate) fn let_go_idle() {
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
-            if idle {
+            if idle && (unmapped_only || !r.host.ram_discarded.load(Relaxed)) {
                 let pressure_gone = if unmapped_only {
                     let Backing::Address(address) = r.backing else { continue };
                     if crate::texture::host_wrote(at) {
@@ -4385,7 +4423,7 @@ fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: as in `let_go_idle` (the caller holds the table).
     let r = unsafe { &*(at as *const Resource) };
-    if !fills(&r.desc) || crate::texture::host_wrote(at) {
+    if !fills(&r.desc) || crate::texture::host_wrote(at) || r.host.ram_discarded.load(Relaxed) {
         return;
     }
     let back = r.host.slot_returned.load(Relaxed);
@@ -4624,7 +4662,7 @@ fn slot_apply(victims: Vec<SlotVictim>, job: &SlotJob, again: bool) -> (u64, u64
                 let r = unsafe { &*(at as *const Resource) };
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                    let idle = !changed && made.as_ref().is_some_and(|(host, _)| {
+                    let idle = !changed && !r.host.ram_discarded.load(Relaxed) && made.as_ref().is_some_and(|(host, _)| {
                         crate::host::long_ago(r.host.used.load(Relaxed), evict_idle_ms, frames)
                             && std::sync::Arc::strong_count(host) == 1
                             && windows::core::Interface::as_raw(&host.texture) as usize == raw
@@ -5595,6 +5633,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            ram_discarded: std::sync::atomic::AtomicBool::new(false),
             small: std::sync::atomic::AtomicU32::new(0),
         },
     });

@@ -92,6 +92,14 @@ internal static class Tests {
    var env=u.Setup(line=>{}).Plan(cmd).EnvironmentVariables;
    foreach(var line in expected){var a=line.Split('=');if((env[a[0]]??"")!=a[1])throw new Exception("Balanced mismatch in "+cmd+": "+line);}
   }
+  var hydra=new[]{"VICTORY_REFRESH_BATCH","VICTORY_REMAP_LONG_HISTORY","VICTORY_VRAM_DISCARD_TEXTURES"};
+  foreach(var key in hydra)if(u.Setup(line=>{}).Plan("run").EnvironmentVariables[key]=="1")throw new Exception("Balanced enables "+key);
+  foreach(var selected in hydra){
+   foreach(var key in hydra)u.SetOption(key,key==selected?"1":"0");
+   var plan=u.Setup(line=>{}).Plan("run").EnvironmentVariables;
+   foreach(var key in hydra)if(plan[key]!=(key==selected?"1":"0"))throw new Exception("Hydra toggle did not reach Play independently: "+key);
+  }
+  foreach(var key in hydra)u.SetOption(key,null);
   if(((CheckBox)u.View.FindName("Borderless")).IsChecked!=true)throw new Exception("Balanced should use borderless fullscreen");
  }
  static void CheckNvmePages(Launcher u,string tmp){
