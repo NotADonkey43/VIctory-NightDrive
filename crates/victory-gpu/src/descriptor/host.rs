@@ -1079,6 +1079,21 @@ pub(crate) fn page_written(at: usize, len: usize) {
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
 const REMAP_LIMIT: usize = 1 << 15;
+// Hydra Stage 18 (60d36c7): keep more published history during bursts that
+// otherwise evict a heap's cursor and make it rescan. Retain Night Drive's
+// unpublished compaction and overflow fallback in both modes.
+const REMAP_LONG_LIMIT: usize = 1 << 18;
+
+fn remap_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if std::env::var_os("VICTORY_REMAP_LONG_HISTORY").is_some_and(|v| v == "1") {
+            REMAP_LONG_LIMIT
+        } else {
+            REMAP_LIMIT
+        }
+    })
+}
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
@@ -1312,6 +1327,7 @@ pub(crate) fn remapped_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
 /// [`remapped_ranges`] but for the heap's slots, which the caller noted.
 fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
+    let limit = remap_limit();
     // The queue's lock is taken once, for the first range that touches made
     // memory; each range is recorded as `remapped` did.
     let mut ranges = None;
@@ -1322,7 +1338,7 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         }
         let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         STALE[1].fetch_add(1, Relaxed);
-        if ranges.record(start, end, REMAP_LIMIT) {
+        if ranges.record(start, end, limit) {
             STALE[2].fetch_add(1, Relaxed);
         }
     }
@@ -8405,6 +8421,26 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remap_history_long_retains_a_cursor_lost_at_stock_capacity() {
+        let mut short = super::RemapQueue::new();
+        let mut long = super::RemapQueue::new();
+        for i in 0..=super::REMAP_LIMIT as u64 {
+            let start = i * 8192;
+            let end = start + 4096;
+            short.record(start, end, super::REMAP_LIMIT);
+            assert!(!long.record(start, end, super::REMAP_LONG_LIMIT));
+            // A current reader publishes these entries while another is behind.
+            short.published = short.latest;
+            long.published = long.latest;
+        }
+        assert!(short.snapshot(0).is_none());
+        let kept = long.snapshot(0).unwrap();
+        assert_eq!(kept.len(), super::REMAP_LIMIT + 1);
+        assert_eq!(kept.first(), Some(&(0, 4096)));
+        assert_eq!(kept.last(), Some(&((super::REMAP_LIMIT as u64) * 8192, (super::REMAP_LIMIT as u64) * 8192 + 4096)));
+    }
+
     use super::*;
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {

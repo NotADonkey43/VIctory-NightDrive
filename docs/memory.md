@@ -11,6 +11,17 @@ Every switch named here is a `VICTORY_*` environment variable read by the
 layer. The code and its commit messages are the authority; the module docs
 named in each section give the details and the evidence.
 
+### Night Drive: texture remap history experiment
+
+`VICTORY_REMAP_LONG_HISTORY=1` retains up to 262,144 texture-memory remap
+records instead of 32,768 (from Hydra Stage 18, `60d36c7`). It can help if a
+slow texture pass loses its cursor during a burst of mappings and has to
+rescan. It retains up to about 6 MiB of queue entries instead of about
+0.75 MiB, plus any transient compaction or snapshot buffers. It changes
+neither the texture budget nor the overflow recovery. Unset or `0` keeps
+the original capacity. In an A/B, compare dropped remap ranges, refresh
+time and pop-in on the same route, not just process memory.
+
 ## The problem
 
 The console has **one memory** that its CPU and GPU share. The title writes a
