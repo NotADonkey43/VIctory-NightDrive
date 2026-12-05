@@ -9,7 +9,7 @@ if($temporary){$Catalog=Join-Path ([IO.Path]::GetTempPath()) ("victory-settings-
 try {
 if($temporary){& "$PSScriptRoot/SettingsCatalog.ps1" -Output $Catalog}
 $Catalog=(Resolve-Path -LiteralPath $Catalog).Path
-& "$fw/csc.exe" "/codepage:65001" "/resource:$catalog,settings.tsv" @iconArgs /nologo /optimize+ /platform:x64 /target:winexe /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Xml.Linq.dll /r:System.IO.Compression.dll "/r:$fw/WPF/PresentationFramework.dll" "/r:$fw/WPF/WindowsBase.dll" "/r:$fw/WPF/PresentationCore.dll" "/resource:$x,Shell.xaml" "/resource:$PSScriptRoot/SaveHistory.xaml,SaveHistory.xaml" "/resource:$PSScriptRoot/Balanced.xml,Balanced.xml" "/out:$out" (Get-ChildItem "$PSScriptRoot/*.cs").FullName
+& "$fw/csc.exe" "/codepage:65001" "/resource:$catalog,settings.tsv" @iconArgs /nologo /optimize+ /platform:x64 /target:winexe /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Xml.Linq.dll /r:System.IO.Compression.dll "/r:$fw/WPF/PresentationFramework.dll" "/r:$fw/WPF/WindowsBase.dll" "/r:$fw/WPF/PresentationCore.dll" "/resource:$x,Shell.xaml" "/resource:$PSScriptRoot/SaveHistory.xaml,SaveHistory.xaml" "/resource:$PSScriptRoot/Balanced.xml,Balanced.xml" "/resource:$PSScriptRoot/Quality.xml,Quality.xml" "/out:$out" (Get-ChildItem "$PSScriptRoot/*.cs").FullName
 $result=$LASTEXITCODE
 } finally { if($temporary){Remove-Item -LiteralPath $Catalog -ErrorAction SilentlyContinue} }
 exit $result

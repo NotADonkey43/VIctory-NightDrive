@@ -44,7 +44,7 @@ internal sealed class SettingsPage {
   Choice("Memory & streaming","VICTORY_CARD_WINDOWS_IDLE_MS","Release idle GPU buffer copies","Controls how soon idle buffer windows in video memory can be reclaimed. Lower values can increase reuploads.","1000:After 1 second|2000:After 2 seconds|5000:After 5 seconds",true);
   Choice("Memory & streaming","VICTORY_TEXTURE_STAGE_MS","Texture preparation time per pass","Sets the CPU time budget for a texture preparation pass. Longer passes can delay frames.","8:8 ms|16:16 ms|24:24 ms|32:32 ms",true);
   Choice("Memory & streaming","VICTORY_SOFT_VIEWS","Mapped memory handling","Logical mappings can avoid Windows mapping stalls at scene changes, at a system RAM cost.","copies:Page copies only|pool:Pool mappings only|1:Both|0:Use Windows views");
-  Choice("Memory & streaming","VICTORY_TEXTURE_ROOM_PERCENT","Texture share of video memory","A lower share leaves room for other GPU work but can extend texture pop-in. Keep recommended unless measuring a memory issue.","80:80%|86:86%|90:90%|95:95%");
+  Choice("Memory & streaming","VICTORY_TEXTURE_ROOM_PERCENT","Texture share of video memory","A higher share can reduce texture pop-in, but leaves less room for other GPU work. Quality uses 95%; try higher values one step at a time.","80:80%|86:86%|90:90%|95:95%|96:96%|97:97%");
   Choice("Memory & streaming","VICTORY_KEEP_SHOWN","Texture replacement","Keep the previous texture visible until its replacement is uploaded instead of showing a neutral placeholder. Revert if you see stale textures.","0:Use a placeholder|1:Keep on matching views|2:Keep until replacement is ready");
   Toggle("Memory & streaming","VICTORY_UPLOAD_AHEAD","Prepare texture uploads in advance","Upload eligible textures before a draw needs them to reduce delays.");
   Toggle("Memory & streaming","VICTORY_POOL_TRIM","Return unused upload memory","Give idle pooled memory back instead of retaining it for future uploads.");
@@ -53,8 +53,6 @@ internal sealed class SettingsPage {
   Toggle("Memory & streaming","VICTORY_TEXTURE_NO_WAIT","Show available texture detail","Reduce stalls by showing the levels that have arrived. Textures can look blurry while loading.");
   Toggle("Memory & streaming","VICTORY_POOL_SMALL","Pack small textures","Let small textures share video memory more efficiently. Keep the SandBar default unless testing a rendering issue.");
   Choice("Memory & streaming","VICTORY_PAINTED_EVERY","Dynamic texture refresh","Checks for updates to signs and screens. More frequent checks use more CPU time."," :Normal checking|4:Every four frames|1:Every frame");
-  Toggle("Hydra experiments","VICTORY_REFRESH_BATCH","Batch memory refresh checks","Checks groups of GPU buffer updates together to reduce CPU work. Off by default. Test on its own with Victory custom.");
-  Toggle("Hydra experiments","VICTORY_REMAP_LONG_HISTORY","Keep more texture mapping history","Uses a little more memory to avoid rescans during heavy streaming. Off by default. Test on its own with Victory custom.");
   Toggle("Hydra experiments","VICTORY_VRAM_DISCARD_TEXTURES","Discard texture pages after upload","Experimental. Lets Windows discard eligible source pages and keeps the VRAM copy. May cause missing textures or higher VRAM use. Off by default. For a discard test, turn sparse NVMe backing off on both runs; file-backed pages are not eligible.");
   Choice("Controls","VICTORY_CONTROLS","Input source","Choose automatic detection, keyboard and mouse, or a controller. DualSense native supports USB and Bluetooth."," :Automatic|keyboard:Keyboard and mouse|gamepad:Controller|dualsense:DualSense (native)");
   Toggle("Controls","VICTORY_MNK","Mouse and keyboard","Enable native mouse and keyboard support. Use F1 → Controls → Key bindings in game to edit bindings.");
@@ -146,7 +144,7 @@ internal sealed class SettingsPage {
  internal void Apply(Engine engine){foreach(var o in Overrides())engine.Env[o.Key]=o.Value;}
  internal void Set(string key,string value){var row=settings.Single(x=>x.Key==key);if(value==null)row.Control.SelectedIndex=0;else Select(row,value);}
  internal void Reset(){foreach(var row in settings)row.Control.SelectedIndex=0;foreach(var box in expert.Values){box.Text="";box.Tag=false;}Notify();}
- static bool IsEditable(string key){return key!=null&&!new[]{"VICTORY_HOME","VICTORY_CONFIG","VICTORY_DATA_DIR","VICTORY_CACHE_DIR","VICTORY_GAME_DIR","VICTORY_PHYSICAL_PAGES_DIR","VICTORY_SHADER_WORKER_GRANT","VICTORY_EXPLICIT_PROFILE"}.Contains(key);}
+ static bool IsEditable(string key){return key!=null&&!new[]{"VICTORY_REFRESH_BATCH","VICTORY_REMAP_LONG_HISTORY","VICTORY_HOME","VICTORY_CONFIG","VICTORY_DATA_DIR","VICTORY_CACHE_DIR","VICTORY_GAME_DIR","VICTORY_PHYSICAL_PAGES_DIR","VICTORY_SHADER_WORKER_GRANT","VICTORY_EXPLICIT_PROFILE"}.Contains(key);}
  TextBox Expert(string key){
   TextBox box;
   if(!expert.TryGetValue(key,out box)){

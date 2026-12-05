@@ -41,10 +41,10 @@ internal sealed class Launcher {
  // straight to Play, and for anyone with prepared files it opens Prepare instead.
  Click("HeroSecondary",()=>{if(!GameLocation.Valid(Field("Game").Text.Trim())||Returning()||HasShaders())Navigate(1);else Start("play");});
  Click("ResetSettings",ResetSettings);
- Choice("QuickPreset").ItemsSource=new[]{"Balanced — Series X, 1440p", "Lower memory — Series S", "Higher quality — Series X, native 1440p"};
+ Choice("QuickPreset").ItemsSource=new[]{"Quality — Series X, 1440p (default)", "Balanced — Series X, 1440p", "Lower memory — Series S"};
  Choice("QuickPreset").SelectedIndex=0;
  Click("ApplyPreset",ApplyPreset);
- if(!File.Exists(settings)) RestoreBalanced();
+ if(!File.Exists(settings)) RestoreQuality();
  Get<CheckBox>("ExactWave64").Click+=(s,e)=>{queueReady=false;Refresh();if(page==1)InspectQueue();};
  for(int i=0;i<4;i++){int index=i;Click("Nav"+i,()=>Navigate(index));}Navigate(0);
  Choice("Console").SelectionChanged+=(s,e)=>Choice("Resolution").IsEnabled=Choice("Console").SelectedIndex==0;
@@ -98,10 +98,10 @@ internal sealed class Launcher {
  }
  void ApplyPreset(){
   int preset=Choice("QuickPreset").SelectedIndex;
-  if(preset==0){RestoreBalanced();Save();State("Balanced profile applied.");return;}
-  Choice("Console").SelectedIndex=preset==1?1:0;
+  if(preset<=1){if(preset==0)RestoreQuality();else RestoreBalanced();Save();State(preset==0?"Quality profile applied.":"Balanced profile applied.");return;}
+  Choice("Console").SelectedIndex=1;
   Choice("Resolution").SelectedIndex=0;
-  Choice("Dlss").SelectedIndex=preset==2?4:0;
+  Choice("Dlss").SelectedIndex=0;
   Choice("Fg").SelectedIndex=0;
   Choice("Rays").SelectedIndex=0;
   State("Profile applied. Check your settings before you play.");
@@ -111,14 +111,16 @@ internal sealed class Launcher {
  void ResetSettings(){
   if(MessageBox.Show(View,"Restore the recommended settings? Your game folder, saves, and prepared files will be kept.","Reset Victory settings",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
   Field("Sources").Clear();Get<Expander>("Custom").IsExpanded=false;Get<CheckBox>("AllKnown").IsChecked=false;
-  RestoreBalanced();Save();State("Recommended settings restored");
+  RestoreQuality();Save();State("Quality settings restored");
  }
- internal void RestoreBalanced(){
+ internal void RestoreQuality(){RestorePreset("Quality.xml",0);}
+ internal void RestoreBalanced(){RestorePreset("Balanced.xml",1);}
+ void RestorePreset(string resource,int index){
   XElement preset;
-  using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Balanced.xml"))preset=XElement.Load(stream);
+  using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))preset=XElement.Load(stream);
   bool wasLoading=loading;loading=true;
   try {
-   Choice("QuickPreset").SelectedIndex=0;
+   Choice("QuickPreset").SelectedIndex=index;
    ApplyRuntimeProfile(preset);
   } finally {loading=wasLoading;}
   ConfigurationChanged();
@@ -211,6 +213,6 @@ internal sealed class Launcher {
  if(RecipeArchive.HasCatalog(Path.Combine(engine.Cache,"pipelines")))engine.Pipelines(false);
  else engine.Say("Graphics files are ready. Nothing recorded from play yet: play a scene once, then come back to Smoother play if you want less stutter there.");
  }else if(op.EndsWith("shaders"))engine.Shaders(op.StartsWith("re-"),src);else engine.Pipelines(op.StartsWith("re-"));});refreshPipelines=op!="play";State(op=="play"?"Game closed":"All set — play when you are ready");}catch(Exception ex){if(ex.GetBaseException() is VendorSetup.NeedsVisualCpp && MessageBox.Show(View,"Install the x64 Visual C++ Redistributable, then try again. Open the Microsoft download page?","One more thing before you play",MessageBoxButton.YesNo)==MessageBoxResult.Yes){try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(VendorSetup.VisualCppHelp){UseShellExecute=true});}catch(System.ComponentModel.Win32Exception){}}q.Enqueue(ex.GetBaseException().Message);Navigate(3);State("Operation did not complete — see Activity.");}finally{if(saveLease!=null)saveLease.Dispose();timer.Stop();flush();busy=false;Refresh();if(refreshPipelines&&op=="prepare")Navigate(0,false);else if(refreshPipelines)InspectQueue();}}
- static string ReleaseProfile(){return Path.Combine(Data,"launcher-victory.xml");}
+ static string ReleaseProfile(){return Path.Combine(Data,"launcher-victory-quality.xml");}
  [STAThread] static int Main(string[] args){try{if(args.Length>=1&&args.Length<=2&&args[0]=="--setup-runtime"){var dir=args.Length==2?RuntimeStore.Resolve(Path.GetFullPath(args[1]),Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"runtime"),null):Engine.Runtime;VendorSetup.Ensure(dir,Console.WriteLine);Console.WriteLine(dir);return 0;}if(Engine.Hash(Engine.Exe)!=Engine.Pin)throw new IOException("Pinned Victory executable does not match this release.");var app=new Application();if(args.Length==2&&args[0]=="--import-recipes"){if(!GameLocation.Valid(args[1]))throw new IOException("Game not found");string key=GameLocation.Key(args[1]);using(SharedGameData.Acquire(SharedGameData.Root(Data,key))){Console.WriteLine(RecipeCarry.Seed(Data,key,Path.Combine(Data,"sessions","sandbar-9d08a24f-custom",key))??"No import needed or no unique source available.");}return 0;}if(args.Contains("--pipeline-status")){var launcher=new Launcher(ReleaseProfile());var e=launcher.Setup(Console.WriteLine);var q=e.Preview();Console.WriteLine(e.Plan().FileName+" | "+q.Fingerprint+" | "+q.Label());return 0;}if(args.Contains("--self-test"))return Tests.Run();bool created;using(var m=new Mutex(true,"Local\\VictoryLaunchera14f7ee4",out created)){if(!created){MessageBox.Show("Close the other Victory Launcher window first.");return 1;}return app.Run(new Launcher(ReleaseProfile()).View);}}catch(Exception e){Console.Error.WriteLine(e);if(args.Length==0)MessageBox.Show(e.Message,"Victory Launcher");return 1;}}
 }

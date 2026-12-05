@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<profile>
+  <stockProfile>false</stockProfile>
+  <nvmePages>false</nvmePages>
+  <exactWave64>false</exactWave64>
+  <disableCpuVram>false</disableCpuVram>
+  <framegenTextureRoom>false</framegenTextureRoom>
+  <allKnownPipelines>false</allKnownPipelines>
+  <customSource>false</customSource>
+  <fullscreen>true</fullscreen>
+  <rt>false</rt>
+  <console>series-x</console>
+  <res>1440p</res>
+  <dlss>quality</dlss>
+  <fg>Off</fg>
+  <prompts>gamepad</prompts>
+  <rayMode>off</rayMode>
+  <extra>VICTORY_TEX_RESIDENCY=3
+VICTORY_TEXTURE_BLOCK_MB=16</extra>
+  <settings>
+    <setting key="VICTORY_FRAME_INTERVAL_US">1000</setting>
+    <setting key="VICTORY_DLSS_PRESET">l</setting>
+    <setting key="VICTORY_DSTORAGE_IO">windows</setting>
+    <setting key="VICTORY_VRAM_BUDGET_MB"></setting>
+    <setting key="VICTORY_SAMPLED_MARKS">1</setting>
+    <setting key="VICTORY_LEVELS_ON_DEMAND">0</setting>
+    <setting key="VICTORY_SMALL_WHEN_FULL">1</setting>
+    <setting key="VICTORY_CARD_WINDOWS_IDLE_MS">1000</setting>
+    <setting key="VICTORY_TEXTURE_STAGE_MS">8</setting>
+    <setting key="VICTORY_SOFT_VIEWS">copies</setting>
+    <setting key="VICTORY_TEXTURE_ROOM_PERCENT">95</setting>
+    <setting key="VICTORY_KEEP_SHOWN">1</setting>
+    <setting key="VICTORY_UPLOAD_AHEAD">1</setting>
+    <setting key="VICTORY_POOL_TRIM">1</setting>
+    <setting key="VICTORY_GPU_DETILE">0</setting>
+    <setting key="VICTORY_TEXTURE_NO_WAIT">1</setting>
+    <setting key="VICTORY_POOL_SMALL">1</setting>
+    <setting key="VICTORY_PAINTED_EVERY">4</setting>
+    <setting key="VICTORY_VRAM_DISCARD_TEXTURES">0</setting>
+    <setting key="VICTORY_INPLACE_VIEW">2</setting>
+    <setting key="VICTORY_RELAY">1</setting>
+    <setting key="VICTORY_CARD_STEPS">1</setting>
+    <setting key="VICTORY_JOIN_PARTS">8</setting>
+    <setting key="VICTORY_THIN">1</setting>
+    <setting key="VICTORY_LOG">warning</setting>
+  </settings>
+</profile>

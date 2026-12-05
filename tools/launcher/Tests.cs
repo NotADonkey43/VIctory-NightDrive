@@ -86,20 +86,30 @@ internal static class Tests {
    if(e.Plan(e.PlayArguments("series-x")).EnvironmentVariables.ContainsKey("VICTORY_WARM_SHARED"))throw new Exception("Preparation switch leaked into Play");
   }
  }
+ static void CheckQuality(Launcher u){
+  var expected=new[]{"VICTORY_MENU_CONSOLE=series-x","VICTORY_NATIVE_1440P=1","VICTORY_DLSS_MODE=quality","VICTORY_DLSS_PRESET=l","VICTORY_DSTORAGE_IO=windows","VICTORY_TEXTURE_ROOM_PERCENT=95","VICTORY_FILE_BACKED_PAGES=0","VICTORY_WINDOWS_FILE_BACKED_PAGES=0","VICTORY_VRAM_DISCARD_TEXTURES=0","VICTORY_HW_RT=0","VICTORY_FRAMEGEN=0","VICTORY_SAMPLED_MARKS=1"};
+  var cmds=new[]{"run","shaders","preload","pipeline-status"};
+  foreach(var cmd in cmds){
+   var env=u.Setup(line=>{}).Plan(cmd).EnvironmentVariables;
+   foreach(var line in expected){var a=line.Split('=');if(env[a[0]]!=a[1])throw new Exception("Quality mismatch in "+cmd+": "+line);}
+   foreach(var key in new[]{"VICTORY_REFRESH_BATCH","VICTORY_REMAP_LONG_HISTORY"})if(env[key]!="1")throw new Exception("Missing built-in Hydra setting: "+key);
+  }
+  var play=u.Setup(line=>{}).Plan("run","--execute");
+  play.EnvironmentVariables["VICTORY_TITLE_MEMORY"]="C:\\private\\path";
+  string settings=Engine.PlaySettings(play);
+  if(!settings.Contains("TEXTURE_ROOM_PERCENT=95")||!settings.Contains("TITLE_MEMORY=(custom)")||settings.Contains("private")||settings.Contains("CACHE_DIR="))throw new Exception("Unsafe or incomplete Play settings log");
+  foreach(var percent in new[]{"96","97"}){
+   u.SetOption("VICTORY_TEXTURE_ROOM_PERCENT",percent);
+   foreach(var cmd in cmds)if(u.Setup(line=>{}).Plan(cmd).EnvironmentVariables["VICTORY_TEXTURE_ROOM_PERCENT"]!=percent)throw new Exception("Texture share did not reach "+cmd+": "+percent);
+  }
+  u.RestoreQuality();
+ }
  static void CheckBalanced(Launcher u){
   var expected=new[]{"VICTORY_MENU_CONSOLE=series-x","VICTORY_NATIVE_1440P=1","VICTORY_DLSS_MODE=balanced","VICTORY_DLSS_PRESET=l","VICTORY_PROMPTS=gamepad","VICTORY_FRAMEGEN=0","VICTORY_HW_RT=0","VICTORY_FRAME_INTERVAL_US=1000","VICTORY_VRAM_BUDGET_MB=","VICTORY_SOFT_VIEWS=copies","VICTORY_DSTORAGE_IO=windows-batch","VICTORY_TEXTURE_ROOM_PERCENT=90","VICTORY_KEEP_SHOWN=1","VICTORY_UPLOAD_AHEAD=1","VICTORY_POOL_TRIM=1","VICTORY_GPU_DETILE=0","VICTORY_POOL_SMALL=1","VICTORY_PAINTED_EVERY=4","VICTORY_WINDOWS_BAR_MB=4096","VICTORY_FILE_BACKED_PAGES=1","VICTORY_WINDOWS_FILE_BACKED_PAGES=1","VICTORY_LOG=warning","VICTORY_SAMPLED_MARKS=1","VICTORY_LEVELS_ON_DEMAND=0","VICTORY_JOIN_PARTS=8","VICTORY_THIN=1","VICTORY_SMALL_WHEN_FULL=1","VICTORY_CARD_WINDOWS_IDLE_MS=1000","VICTORY_TEXTURE_STAGE_MS=8","VICTORY_AMBIENT=0.8","VICTORY_AMBIENT_SPECULAR=1","VICTORY_TITLE_MEMORY=own","VICTORY_TEXTURE_NO_WAIT=1","VICTORY_INPLACE_VIEW=2","VICTORY_RELAY=1","VICTORY_CARD_STEPS=1"};
   foreach(var cmd in new[]{"run","shaders","preload","pipeline-status"}){
    var env=u.Setup(line=>{}).Plan(cmd).EnvironmentVariables;
    foreach(var line in expected){var a=line.Split('=');if((env[a[0]]??"")!=a[1])throw new Exception("Balanced mismatch in "+cmd+": "+line);}
   }
-  var hydra=new[]{"VICTORY_REFRESH_BATCH","VICTORY_REMAP_LONG_HISTORY","VICTORY_VRAM_DISCARD_TEXTURES"};
-  foreach(var key in hydra)if(u.Setup(line=>{}).Plan("run").EnvironmentVariables[key]=="1")throw new Exception("Balanced enables "+key);
-  foreach(var selected in hydra){
-   foreach(var key in hydra)u.SetOption(key,key==selected?"1":"0");
-   var plan=u.Setup(line=>{}).Plan("run").EnvironmentVariables;
-   foreach(var key in hydra)if(plan[key]!=(key==selected?"1":"0"))throw new Exception("Hydra toggle did not reach Play independently: "+key);
-  }
-  foreach(var key in hydra)u.SetOption(key,null);
   if(((CheckBox)u.View.FindName("Borderless")).IsChecked!=true)throw new Exception("Balanced should use borderless fullscreen");
  }
  static void CheckNvmePages(Launcher u,string tmp){
@@ -158,11 +168,13 @@ internal static class Tests {
   u.Navigate(1,false);CheckExpanderHeader(w,advanced);u.Navigate(0,false);
   Console.WriteLine("Expander text contrast verified in both open and closed states.");
   if(advanced.IsExpanded||!((StackPanel)advanced.Content).Children.Contains((UIElement)w.FindName("QueueDetail"))||!Equals(((Button)w.FindName("Nav1")).Content,"Smoother play")||!Equals(((Button)w.FindName("Pipelines")).Content,"Reduce stutter"))throw new Exception("Player-facing setup and Advanced tools are not separated");
-  CheckBalanced(u);
+  CheckQuality(u);
   ((TextBox)w.FindName("Extra")).Text="VICTORY_SAMPLED_MARKS=0";
   u.SetOption("VICTORY_DLSS_PRESET","k");
+  u.RestoreQuality();CheckQuality(u);
   u.RestoreBalanced();CheckBalanced(u);
-  Console.WriteLine("Fresh profile and restored Balanced match the tested Play and preparation settings.");
+  u.RestoreQuality();
+  Console.WriteLine("Quality defaults, Balanced preset, and 96–97% texture shares verified for Play and preparation.");
   if(u.CatalogCount<400)throw new Exception("Runtime settings catalog missing");
   u.SetOption("VICTORY_FRAME_INTERVAL_US","16667");u.SetOption("VICTORY_DSTORAGE_IO","one");u.SetOption("VICTORY_MNK","1");
   foreach(string command in new[]{"run","shaders","preload","pipeline-status"}){

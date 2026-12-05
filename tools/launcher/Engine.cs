@@ -19,9 +19,28 @@ internal sealed class Engine {
  internal static string Hash(string file){using(var h=SHA256.Create())using(var f=File.OpenRead(file))return BitConverter.ToString(h.ComputeHash(f)).Replace("-","");}
  internal void Say(string s){if(s==null)return;lock(gate){File.AppendAllText(logFile,s+Environment.NewLine);}Log(s);}
  internal static string Quote(string a){return "\""+Regex.Replace(a,"(\\\\*)(\"|$)",m=>new string('\\',m.Groups[1].Length*2)+(m.Groups[2].Length>0?"\\\"":""))+"\"";}
- internal ProcessStartInfo Plan(params string[] args){var p=new ProcessStartInfo(Exe,String.Join(" ",args.Select(Quote))){UseShellExecute=false,WorkingDirectory=Home,RedirectStandardError=true,RedirectStandardOutput=true,CreateNoWindow=true};foreach(string k in p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("VICTORY_",StringComparison.OrdinalIgnoreCase)).ToArray())p.EnvironmentVariables.Remove(k);foreach(var e in Env)p.EnvironmentVariables[e.Key]=e.Value;p.EnvironmentVariables.Remove("RUST_LOG");if(!Stock)p.EnvironmentVariables["VICTORY_EXPLICIT_PROFILE"]="1";return p;}
+ internal ProcessStartInfo Plan(params string[] args){var p=new ProcessStartInfo(Exe,String.Join(" ",args.Select(Quote))){UseShellExecute=false,WorkingDirectory=Home,RedirectStandardError=true,RedirectStandardOutput=true,CreateNoWindow=true};foreach(string k in p.EnvironmentVariables.Keys.Cast<string>().Where(k=>k.StartsWith("VICTORY_",StringComparison.OrdinalIgnoreCase)).ToArray())p.EnvironmentVariables.Remove(k);foreach(var e in Env)p.EnvironmentVariables[e.Key]=e.Value;p.EnvironmentVariables.Remove("RUST_LOG");if(!Stock){
+  p.EnvironmentVariables["VICTORY_EXPLICIT_PROFILE"]="1";
+  // Keep the exact tested Hydra executable and activate both proven paths in every custom plan.
+  p.EnvironmentVariables["VICTORY_REFRESH_BATCH"]="1";
+  p.EnvironmentVariables["VICTORY_REMAP_LONG_HISTORY"]="1";
+ }return p;}
  internal string[] PlayArguments(string model){var title=Path.Combine(Game,"game_scarlett_master.exe");return Stock?new[]{"play",title}:new[]{"run",title,"--console",model,"--execute"};}
- internal int Run(string[] args,bool borderless=false,Action<string> inspect=null){return Execute(Plan(args),borderless,s=>{Say(s);if(inspect!=null)inspect(s);});}
+ internal static string PlaySettings(ProcessStartInfo plan){
+  // Allowlist: do not copy paths or arbitrary Expert values into the diagnostic header.
+  var keys="MENU_CONSOLE NATIVE_1440P RENDER_1080P DLSS DLSS_MODE DLSS_PRESET FRAMEGEN HW_RT DSTORAGE_IO FILE_BACKED_PAGES SOFT_VIEWS TITLE_MEMORY VRAM_BUDGET_MB WINDOWS_BAR_MB TEXTURE_ROOM_PERCENT TEXTURE_STAGE_MS TEXTURE_NO_WAIT SMALL_WHEN_FULL KEEP_SHOWN UPLOAD_AHEAD POOL_TRIM GPU_DETILE POOL_SMALL LEVELS_ON_DEMAND SAMPLED_MARKS CARD_WINDOWS_IDLE_MS PAINTED_EVERY SLOT_EVICT SLOT_EVICT_PERCENT TEXTURE_SOFT_MB VRAM_DISCARD_TEXTURES REFRESH_BATCH REMAP_LONG_HISTORY JOIN_PARTS THIN RELAY INPLACE_VIEW CARD_STEPS".Split(' ');
+  return String.Join(" ",keys.Select(key=>key+"="+SettingValue(plan.EnvironmentVariables["VICTORY_"+key])));
+ }
+ static string SettingValue(string value){return value==null?"(unset)":value.Length==0?"(empty)":
+  Regex.IsMatch(value,@"\A[a-zA-Z0-9_.+\-]{1,32}\z")?value:"(custom)";}
+ internal int Run(string[] args,bool borderless=false,Action<string> inspect=null){
+  var plan=Plan(args);
+  if(!Stock&&args.Length>0&&args[0]=="run"&&args.Contains("--execute")){
+   Say("Night Drive runtime: "+Pin.Substring(0,12));
+   Say("Victory custom (launch settings): "+PlaySettings(plan));
+  }
+  return Execute(plan,borderless,s=>{Say(s);if(inspect!=null)inspect(s);});
+ }
  internal int RunCompiler(string[] args,string grant,Action<string> line){var start=Plan(args);start.EnvironmentVariables["VICTORY_SHADER_WORKER_GRANT"]=grant;return Execute(start,false,line);}
  int Execute(ProcessStartInfo start,bool borderless,Action<string> line){using(var p=new Process()){p.StartInfo=start;DataReceivedEventHandler read=(s,e)=>{if(e.Data!=null)line(e.Data);};p.OutputDataReceived+=read;p.ErrorDataReceived+=read;p.Start();p.BeginOutputReadLine();p.BeginErrorReadLine();while(borderless&&!p.WaitForExit(250)){p.Refresh();if(Fullscreen(p.MainWindowHandle)){Say("Borderless fullscreen applied.");break;}}p.WaitForExit();return p.ExitCode;}}
  [DllImport("user32",EntryPoint="SetWindowLongPtrW")] static extern IntPtr Style(IntPtr h,int i,IntPtr v);

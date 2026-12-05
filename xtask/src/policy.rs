@@ -173,7 +173,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         !file.contains('/') && matches!(ext.as_deref(), Some("cs" | "xaml"))
     });
     let allowed = launcher_source
-        || matches!(path, "tools/launcher/Balanced.xml" | "tools/launcher/defaults.ini" | "tools/native-dstorage-bridge/lease_fixture.cpp")
+        || matches!(path, "tools/launcher/Balanced.xml" | "tools/launcher/Quality.xml" | "tools/launcher/defaults.ini" | "tools/native-dstorage-bridge/lease_fixture.cpp")
         || path == "bindings.ini"
         || ALLOWED_NAMES.contains(&name)
         || ext
